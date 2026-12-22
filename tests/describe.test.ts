@@ -66,7 +66,7 @@ describe("describeDocument on a big sheet", () => {
     const columns = Array.from({ length: 26 }, (_, index) => String.fromCharCode(65 + index));
     const doc = sheetWith({ ...Object.fromEntries(columns.map((col) => [`${col}1`, words(`${col} `.repeat(4000))])), A2: words("Second row") });
     const first = describeDocument(doc, { part: "A1:Z2" });
-    expect(first).toContain("(the first 1000 of 8000 characters)");
+    expect(first).toContain("of 8000 characters)");
     expect(first).toMatch(/Read on with app_state\(\{ "part": "[B-Z]1:Z1" \}\), then A2:Z2\./);
     const second = describeDocument(doc, { part: nextPart(first)! });
     expect(second).toContain(`${nextPart(first)!.split(":")[0]}: `);
@@ -83,6 +83,82 @@ describe("describeDocument on a big sheet", () => {
   });
 });
 
+describe("long texts and lists", () => {
+  const longText = "ő".repeat(30_000);
+
+  test("texts of any alphabet leave room for what comes after them", () => {
+    const everything: CellSnapshot = { input: { kind: "formula", formula: `="${longText}"` }, formatted: `${longText}\n`, note: longText };
+    const doc = sheetWith({ A1: everything, B1: everything, A2: words("Second row") });
+    const whole = describeDocument(doc, {});
+    expect(bytes(whole)).toBeLessThan(TOOL_ANSWER_LIMIT * 0.85);
+    expect(whole).toContain("Second row");
+    expect(whole).toContain("Only the user can approve changes and send them to Google Sheets.");
+    const alone = describeDocument(doc, { part: "A1" });
+    expect(bytes(alone)).toBeLessThan(TOOL_ANSWER_LIMIT * 0.85);
+    expect(bytes(alone)).toBeGreaterThan(bytes(describeDocument(doc, { part: "A1:B1" })) * 1.5);
+    expect(alone).toContain("of 30001 characters)");
+  });
+
+  test("many changes and comments are cut in the whole sheet's description, and listed when asked for", () => {
+    const thread = (index: number) => ({ commentId: `doco.${index}`, cell: "A1", content: index === 0 ? "ő".repeat(400) : `Comment ${index}`, author: "Bob", status: "OPEN" as const, replies: [{ postId: `p${index}`, author: "Ana", content: "Yes" }] });
+    const bare = bigSheet();
+    const commented: GoogleSheet = { ...bare, snapshot: { ...bare.snapshot!, comments: Array.from({ length: 150 }, (_, index) => thread(index)) } };
+    const doc = Array.from({ length: 250 }, (_, index) => index + 1).reduce((changed, row) => applyOperation(changed, { op: "set", cell: `D${row}`, value: `New ${row}` }, agent).document, commented);
+    const whole = describeDocument(doc, {});
+    expect(bytes(whole)).toBeLessThan(TOOL_ANSWER_LIMIT * 0.85);
+    expect(listedRows(whole).length).toBeGreaterThan(10);
+    expect(whole).toContain("## Pending changes (250, 0 approved)");
+    expect(whole).toMatch(/… and \d+ more lines: app_state\(\{ "part": "changes" \}\)/);
+    expect(whole).toMatch(/… and \d+ more lines: app_state\(\{ "part": "comments" \}\)/);
+    expect(whole).toContain("of 400 characters)");
+    expect(describeDocument(doc)).toMatch(/… and \d+ more lines$/m);
+
+    const changes = describeDocument(doc, { part: "changes" });
+    expect(changes).toContain("Set D250 to New 250");
+    const comments = describeDocument(doc, { part: "comments" });
+    expect(comments).toContain('"Comment 149"');
+    expect(comments).toContain("ő".repeat(400));
+    expect(bytes(changes)).toBeLessThan(TOOL_ANSWER_LIMIT * 0.85);
+    expect(bytes(comments)).toBeLessThan(TOOL_ANSWER_LIMIT * 0.85);
+    expect(describeDocument(bigSheet(), { part: "comments" })).toContain("None.");
+    expect(describeDocument(bigSheet(), { part: "changes" })).toContain("None.");
+  });
+});
+
+describe("long changes and comments", () => {
+  const isShortEnough = (text: string) => expect(bytes(text)).toBeLessThan(TOOL_ANSWER_LIMIT * 0.85);
+
+  test("every change is listed, however long the text it sets or its conflict is", () => {
+    const rows = Array.from({ length: 10 }, (_, index) => index + 1);
+    const long = rows.reduce((doc, row) => applyOperation(doc, { op: "set", cell: `D${row}`, value: "x".repeat(3_000) }, agent).document, bigSheet());
+    const doc = { ...long, changes: long.changes.map((change, index) => (index === 0 ? { ...change, problem: `D1 changed in Google Sheets (now "${"ő".repeat(30_000)}")` } : change)) };
+    for (const text of [describeDocument(doc, {}), describeDocument(doc, { part: "changes" })]) {
+      expect([...text.matchAll(/^- (c\d+) \[pending/gm)].map(([, id]) => id)).toEqual(rows.map((row) => `c${row}`));
+      expect(text).toContain("CONFLICT: D1 changed in Google Sheets");
+      isShortEnough(text);
+    }
+  });
+
+  test("a long comment is whole when the others leave room for it, else every one is listed", () => {
+    const withComments = (...contents: string[]): GoogleSheet => {
+      const doc = bigSheet();
+      return { ...doc, snapshot: { ...doc.snapshot!, comments: contents.map((content, index) => ({ commentId: `doco.${index}`, cell: "A1", content, author: "Bob", status: "OPEN", replies: [] })) } };
+    };
+    const long = "y".repeat(9_000);
+    expect(describeDocument(withComments(long, "Short"), { part: "comments" })).toContain(long);
+    const several = describeDocument(withComments(long, long, long), { part: "comments" });
+    expect([...several.matchAll(/^- (doco\.\d)/gm)]).toHaveLength(3);
+    isShortEnough(several);
+  });
+
+  test("a long pending text beside a long note is cut when its cell is asked for", () => {
+    const noted = applyOperation(sheetWith({}), { op: "note", cell: "A1", note: "ő".repeat(20_000) }, agent).document;
+    const text = describeDocument(applyOperation(noted, { op: "set", cell: "A1", value: "ű".repeat(20_000) }, agent).document, { part: "A1" });
+    expect(text).toContain("note:");
+    isShortEnough(text);
+  });
+});
+
 describe("a part of the sheet", () => {
   test("holds the cells of the asked range only, pending ones marked", () => {
     const doc = applyOperation(bigSheet(), { op: "set", cell: "B501", value: "New" }, agent).document;
@@ -91,7 +167,7 @@ describe("a part of the sheet", () => {
     expect(text).toContain('Row 500: B500: "B500 értéke" | C500: "C500 értéke"');
     expect(text).toContain('Row 501: B501: "New" {pending} | C501: "C501 értéke"');
     expect(listedRows(text)).toEqual([500, 501]);
-    expect(text).toContain("1 pending change: app_state without a part lists them.");
+    expect(text).toContain('1 pending change: app_state({ "part": "changes" }) lists them.');
     expect(describeDocument(bigSheet(), { part: "'Árak'!A7" })).toContain('Row 7: A7: "A7 értéke"');
   });
 
