@@ -126,7 +126,16 @@ function startGoogle(): Promise<string> {
   );
 }
 
-const view = (page: Page): FrameLocator => page.frameLocator(".canvas-panel:visible .canvas-frame.app iframe");
+const APP_FRAME = ".canvas-panel:visible .canvas-frame.app iframe";
+
+/** The sheet's view, once it has painted: a click before that can get lost. */
+async function paintedView(page: Page): Promise<FrameLocator> {
+  const frame = page.frameLocator(APP_FRAME);
+  await expect(frame.locator(".app")).toBeVisible();
+  await mirador.untilFramePainted(page, page.locator(APP_FRAME));
+  return frame;
+}
+
 const tool = (conversation: string, name: string, args: Record<string, unknown>) => mirador.callCanvasTool(host, conversation, name, args);
 
 test.beforeAll(async () => {
@@ -191,7 +200,7 @@ test("agent pulls sheet, proposes edits/rows/notes/formats, user types directly,
   expect(stateText).toContain('B4: "$30.75" [formula: =SUM(B2:B3)]');
   expect(stateText).toContain('note:"Auto-summed"');
 
-  const frame = view(page);
+  const frame = await paintedView(page);
   await expect(frame.locator("h2")).toHaveText("Q4 Budget");
   await expect(frame.locator('[data-cell="A2"]')).toHaveText("Apples");
   await expect(frame.locator('[data-cell="B4"]')).toHaveText("$30.75");
@@ -260,7 +269,7 @@ test("conflicting cell edit stays pending with a note while non-conflicting chan
   google.spreadsheet.sheets![0]!.data![0]!.rowData![1]!.values![1]!.userEnteredValue = { numberValue: 12 };
   google.spreadsheet.sheets![0]!.data![0]!.rowData![1]!.values![1]!.formattedValue = "$12.00";
 
-  const frame = view(page);
+  const frame = await paintedView(page);
   await frame.getByRole("button", { name: "Approve all" }).click();
   await frame.getByRole("button", { name: /Send to Google Sheets \(2\)/ }).click();
 
@@ -283,7 +292,7 @@ test("expired sign-in shows Sign in button in view, and deleteRows + drop restor
   const pullFailed = await tool(conv, "app_run", { task: "pull" });
   expect(pullFailed).toContain("Sign in a Google account");
 
-  const frame = view(page);
+  const frame = await paintedView(page);
   await expect(frame.locator(".problem")).toContainText("Sign in a Google account");
   await mirador.untilFramePainted(page, page.locator(".canvas-panel:visible .canvas-frame.app iframe"));
   // Clear expired before clicking Sign in so token refresh works after re-login.
@@ -314,7 +323,7 @@ test("user can undo the last send when nobody changed those cells since", async 
   await tool(conv, "apply", { op: { op: "set", cell: "B2", value: 99 } });
   await tool(conv, "apply", { op: { op: "note", cell: "B4", note: "Updated note" } });
 
-  const frame = view(page);
+  const frame = await paintedView(page);
   await frame.getByRole("button", { name: "Approve all" }).click();
   await frame.getByRole("button", { name: /Send to Google Sheets \(2\)/ }).click();
   await expect(frame.locator(".task.done")).toContainText("Sent 2 changes");
@@ -347,7 +356,7 @@ test.describe("phone / narrow layout", () => {
     await tool(conv, "app_run", { task: "pull" });
     await tool(conv, "apply", { op: { op: "set", cell: "B2", value: 42 } });
 
-    const frame = view(page);
+    const frame = await paintedView(page);
     await expect(frame.locator("h2")).toHaveText("Q4 Budget");
 
     // Starts folded as a slim bottom bar with counts and Send button.
@@ -390,7 +399,7 @@ test("cell-pinned comments: read, reply, resolve, add new comment, approve and s
   await tool(conv, "apply", { op: { op: "link", url: URL } });
   await tool(conv, "app_run", { task: "pull" });
 
-  const frame = view(page);
+  const frame = await paintedView(page);
   await expect(frame.locator('[data-cell="B2"] .comment-corner')).toBeVisible();
 
   // Open Comments tab, reply to Ben's thread, and resolve it.
@@ -436,7 +445,7 @@ test("local .xlsx workbook opens via documentFor, edits, saves to disk, and undo
   await tool(conv, "app_open", { app: "google-sheets", file: "local-budget.xlsx" });
   await tool(conv, "app_run", { task: "pull" });
 
-  const frame = view(page);
+  const frame = await paintedView(page);
   await expect(frame.locator("h2")).toHaveText("local-budget.xlsx");
   await expect(frame.locator('[data-cell="A2"]')).toHaveText("Apples");
 
@@ -481,7 +490,7 @@ test("multi-cell drag selection formats a range, asks the agent, and inserts a c
   await tool(conv, "apply", { op: { op: "link", url: URL } });
   await tool(conv, "app_run", { task: "pull" });
 
-  const frame = view(page);
+  const frame = await paintedView(page);
   await expect(frame.locator('[data-cell="A2"]')).toHaveText("Apples");
   await mirador.untilFramePainted(page, page.locator(".canvas-panel:visible .canvas-frame.app iframe"));
 
@@ -546,7 +555,7 @@ test("renders merged headers across frozen panes, column widths, wrapping, condi
   await tool(conv, "apply", { op: { op: "link", url: URL } });
   await tool(conv, "app_run", { task: "pull" });
 
-  const frame = view(page);
+  const frame = await paintedView(page);
   // Merged A1:D1 splits across the 2-col freeze boundary: A1 (colspan=2, sticky) + C1 (colspan=2, inherits navy fill).
   await expect(frame.locator('[data-cell="A1"]')).toHaveAttribute("colspan", "2");
   await expect(frame.locator('[data-cell="A1"]')).toHaveClass(/frozen-corner-cell/);
@@ -580,7 +589,7 @@ test("clicking a change in To send scrolls it into view, skips fake (cleared) on
     op: { op: "set", range: "Z2:Z4", values: [[""], ["VERY SIMILAR — review on Z3"], [""]] },
   });
 
-  const frame = view(page);
+  const frame = await paintedView(page);
   await expect(frame.locator(".change-card")).toHaveCount(2);
 
   // Unchanged empty cells Z2 and Z4 must NOT show "(cleared)".
@@ -647,7 +656,7 @@ test("switching tabs via bottom tab bar or cross-tab change card loads the targe
   // Propose c1 on Budget (B2).
   await tool(conv, "apply", { op: { op: "set", cell: "B2", value: 99 } });
 
-  const frame = view(page);
+  const frame = await paintedView(page);
   await expect(frame.locator('[data-cell="A2"]')).toHaveText("Apples");
 
   // Click Summary in the bottom tab bar -> actually switches to Summary with 1 GET (cached metadata + token)!
@@ -706,7 +715,7 @@ test("the agent reads a range far down a big sheet, the grid draws only that, an
   expect(await tool(conv, "app_state", { part: "A5001:B5001" })).toContain('A5001: "far down"');
   await tool(conv, "apply", { op: { op: "set", cell: "A5001", value: "changed far down" } });
 
-  const frame = view(page);
+  const frame = await paintedView(page);
   await expect(frame.locator('[data-cell="A5001"] ins.diff-new')).toHaveText("changed far down");
   await expect(frame.getByText("Only A5000:Z5100 was loaded from Google Sheets.")).toBeVisible();
   await expect(frame.locator('[data-cell="A2"]')).toHaveCount(0);
