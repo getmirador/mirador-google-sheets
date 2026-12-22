@@ -1,12 +1,13 @@
 /**
- * Mirador's app plugin API, version 28, as this plugin uses it.
+ * Mirador's app plugin API, version 28, as this plugin uses it, with what it takes from a newer one when it is there.
  */
 
 export interface AppHost<Document = unknown> {
   parse(text: string): Document;
   serialize(document: Document): string;
   apply(document: Document, operation: unknown, author: AppAuthor): { document: Document; inverse: unknown; summary: string; touched?: string[] };
-  describe(document: Document): string;
+  /** From API 43 on Mirador passes `asked`, with the part of the document the agent asked app_state for. */
+  describe(document: Document, asked?: { part?: string }): string;
   documentFor?(file: string): string | null;
   create?(openedFile?: string): Document;
   tasks?: Record<string, AppTask<Document>>;

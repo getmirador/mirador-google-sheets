@@ -333,6 +333,22 @@ export function projectGrid(snapshot: Snapshot, changes: Change[]): ProjectedGri
   };
 }
 
+/** The base rows or columns under the active ones of a span, or null when all of them are inserted. */
+function baseSpanOf(bases: Array<number | null>, start: number, end: number): { start: number; end: number } | null {
+  const lastActive = bases.length - 1;
+  const pastTheGrid = (index: number) => (bases[lastActive] ?? lastActive) + index - lastActive;
+  const first = start > lastActive ? pastTheGrid(start) : bases.slice(start, end).find((base) => base !== null);
+  const last = end - 1 > lastActive ? pastTheGrid(end - 1) : bases.slice(start, end).findLast((base) => base !== null);
+  return first == null || last == null ? null : { start: first, end: last + 1 };
+}
+
+/** The cells of the sheet as it was read that lie under an area of the grid, or null when they are all newly inserted. */
+export function baseAreaOf(grid: ProjectedGrid, area: GridRect): GridRect | null {
+  const rows = baseSpanOf(grid.activeRows.map((row) => (row.kind === "base" ? row.baseRow : null)), area.startRow, area.endRow);
+  const cols = baseSpanOf(grid.activeCols.map((col) => (col.kind === "base" ? col.baseCol : null)), area.startCol, area.endCol);
+  return rows && cols ? { startRow: rows.start, endRow: rows.end, startCol: cols.start, endCol: cols.end } : null;
+}
+
 /** Computes the effective cell state and pending diff overlay for one active virtual cell (0-based). */
 export function cellOverlayAt(
   snapshot: Snapshot,

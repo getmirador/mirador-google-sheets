@@ -1,6 +1,15 @@
-import { formatCell, formatRect, parseA1Range, parseCell } from "./a1.ts";
-import { formatCellValue, type CellFormat, type GoogleSheet } from "./document.ts";
-import { cellOverlayAt, changeSummary, projectGrid } from "./grid.ts";
+import { formatCell, formatRect, parseA1Range, parseCell, rectContains, type GridRect } from "./a1.ts";
+import { formatCellValue, type CellFormat, type GoogleSheet, type Snapshot } from "./document.ts";
+import { baseAreaOf, cellOverlayAt, changeSummary, projectGrid, type CellOverlay, type ProjectedGrid } from "./grid.ts";
+
+/** Some harnesses pass on only the first 20 KB of a tool's answer, and Mirador adds words of its own to this one. */
+const ANSWER_BYTES = 16_000;
+const LEAST_CELL_BYTES = 6_000;
+const CELL_TEXT_IN_A_RANGE = 1_000;
+const CELL_TEXT_ALONE = 10_000;
+
+const bytesOf = (text: string) => new TextEncoder().encode(text).length;
+const isOneCell = (area: GridRect) => area.endRow - area.startRow === 1 && area.endCol - area.startCol === 1;
 
 function formatTags(fmt?: CellFormat): string[] {
   if (!fmt) return [];
@@ -12,7 +21,171 @@ function formatTags(fmt?: CellFormat): string[] {
   return tags;
 }
 
-export function describeDocument(doc: GoogleSheet): string {
+function cutText(text: string, longest: number, shown: (text: string) => string): string {
+  return text.length > longest ? `${shown(`${text.slice(0, longest)}…`)} (the first ${longest} of ${text.length} characters)` : shown(text);
+}
+
+function cellWords(address: string, overlay: CellOverlay, longestText: number): string | null {
+  const { value, formatted, note } = overlay;
+  const tags = formatTags(overlay.format);
+  if (value.kind === "empty" && !note && tags.length === 0 && !overlay.valueChange) return null;
+  const quoted = (text: string) => cutText(text, longestText, JSON.stringify);
+  const valueWords = () => {
+    switch (value.kind) {
+      case "empty":
+        return "(empty)";
+      case "formula": {
+        const formula = `[formula: ${cutText(value.formula, longestText, String)}]`;
+        return formatted && formatted !== value.formula ? `${quoted(formatted)} ${formula}` : formula;
+      }
+      case "number":
+        return `${formatted || formatCellValue(value)} (${value.value})`;
+      default:
+        return quoted(formatted || formatCellValue(value));
+    }
+  };
+  if (note) tags.push(`note:${quoted(note)}`);
+  if (overlay.valueChange || overlay.noteChange || overlay.formatChange) tags.push("pending");
+  return `${address}: ${valueWords()}${tags.length ? ` {${tags.join(", ")}}` : ""}`;
+}
+
+/** The cells of an area with something in them, read or pending, as ascending columns by ascending row. */
+function filledCells(doc: GoogleSheet, snap: Snapshot, grid: ProjectedGrid, area: GridRect): Array<[row: number, cols: number[]]> {
+  const colsByRow = new Map<number, Set<number>>();
+  const add = (row: number, col: number) => {
+    if (row < area.startRow || row >= area.endRow || col < area.startCol || col >= area.endCol) return;
+    colsByRow.set(row, (colsByRow.get(row) ?? new Set()).add(col));
+  };
+
+  const activeRowOf = new Map(grid.activeRows.flatMap((origin, row): Array<[number, number]> => (origin.kind === "base" ? [[origin.baseRow, row]] : [])));
+  const activeColOf = new Map(grid.activeCols.flatMap((origin, col): Array<[number, number]> => (origin.kind === "base" ? [[origin.baseCol, col]] : [])));
+  for (const address of Object.keys(snap.cells)) {
+    const base = parseCell(address);
+    const row = activeRowOf.get(base.row);
+    const col = activeColOf.get(base.col);
+    if (row !== undefined && col !== undefined) add(row, col);
+  }
+  for (const change of doc.changes) {
+    if (change.tab !== snap.tab) continue;
+    if (change.kind === "note") {
+      const { row, col } = parseCell(change.cell);
+      add(row, col);
+    } else if (change.kind === "set" || change.kind === "clear" || change.kind === "format") {
+      const rect = parseA1Range(change.range);
+      for (let row = Math.max(rect.startRow, area.startRow); row < Math.min(rect.endRow, area.endRow); row++) {
+        for (let col = Math.max(rect.startCol, area.startCol); col < Math.min(rect.endCol, area.endCol); col++) add(row, col);
+      }
+    }
+  }
+  return [...colsByRow]
+    .sort(([a], [b]) => a - b)
+    .map(([row, cols]) => [row, [...cols].sort((a, b) => a - b)]);
+}
+
+interface CellListing {
+  lines: string[];
+  /** What didn't fit, in reading order. */
+  left: GridRect[];
+}
+
+/** The cells of an area row by row, as many as fit: whole rows, except that a first row too long by itself is cut between two cells. */
+function listCells(doc: GoogleSheet, snap: Snapshot, grid: ProjectedGrid, area: GridRect, room: number): CellListing {
+  const longestText = isOneCell(area) ? CELL_TEXT_ALONE : CELL_TEXT_IN_A_RANGE;
+  const lines: string[] = [];
+  let bytesLeft = room;
+  for (const [row, cols] of filledCells(doc, snap, grid, area)) {
+    const cells = cols.flatMap((col) => {
+      const words = cellWords(formatCell(row, col), cellOverlayAt(snap, grid, doc.changes, row, col), longestText);
+      return words ? [{ col, words }] : [];
+    });
+    if (cells.length === 0) continue;
+    const rowOf = (listed: typeof cells) => `Row ${row + 1}: ${listed.map(({ words }) => words).join(" | ")}`;
+    const line = rowOf(cells);
+    if (bytesOf(line) < bytesLeft) {
+      lines.push(line);
+      bytesLeft -= bytesOf(line) + 1;
+      continue;
+    }
+    if (lines.length > 0) return { lines, left: [{ ...area, startRow: row }] };
+
+    const firstLeftOut = cells.findIndex((_, index) => index > 0 && bytesOf(rowOf(cells.slice(0, index + 1))) >= bytesLeft);
+    const restOfRow = firstLeftOut === -1 ? [] : [{ startRow: row, endRow: row + 1, startCol: cells[firstLeftOut]!.col, endCol: area.endCol }];
+    const rowsBelow = row + 1 < area.endRow ? [{ ...area, startRow: row + 1 }] : [];
+    return { lines: [rowOf(firstLeftOut === -1 ? cells : cells.slice(0, firstLeftOut))], left: [...restOfRow, ...rowsBelow] };
+  }
+  return { lines, left: [] };
+}
+
+function readOnWords(left: GridRect[], takesPart: boolean): string {
+  const [next, ...later] = left.map(formatRect);
+  const then = later.length ? `, then ${later.join(", ")}` : "";
+  return takesPart
+    ? `Not all of it fits here. Read on with app_state({ "part": "${next}" })${then}.`
+    : `Not all of it fits here. To read on, apply { "op": "window", "range": "${next}" } and read app_state again${then}.`;
+}
+
+/** Says which cells of an area nobody read, so the agent doesn't take them for empty ones. */
+function unreadWords(snap: Snapshot, grid: ProjectedGrid, area: GridRect): string | null {
+  const base = baseAreaOf(grid, area);
+  if (!base) return null;
+  const tab = snap.tabs.find(({ title }) => title === snap.tab);
+  const onTab = {
+    ...base,
+    endRow: Math.min(base.endRow, tab?.rowCount ?? base.endRow),
+    endCol: Math.min(base.endCol, tab?.columnCount ?? base.endCol),
+  };
+  if (onTab.startRow >= onTab.endRow || onTab.startCol >= onTab.endCol) return `${snap.tab} has only ${tab?.rowCount} rows and ${tab?.columnCount} columns.`;
+  if (rectContains(snap.range, onTab)) return null;
+  return `Only ${formatRect(snap.range)} has been read, so the other cells of ${formatRect(area)} are unknown here, not empty. To read them, apply { "op": "window", "range": "${formatRect(onTab)}" }, then run the task "pull".`;
+}
+
+function cellSection(doc: GoogleSheet, snap: Snapshot, grid: ProjectedGrid, area: GridRect, room: number, takesPart: boolean): string[] {
+  const { lines, left } = listCells(doc, snap, grid, area, room);
+  const unread = unreadWords(snap, grid, area);
+  return [
+    ...(lines.length ? lines : [unread ? "(nothing read here)" : "(empty)"]),
+    ...(left.length ? [readOnWords(left, takesPart)] : []),
+    ...(unread ? [unread] : []),
+  ];
+}
+
+/** The area an A1 range asks for on the tab that was read; a sheet name before it must be that tab's. */
+function askedArea(snap: Snapshot, part: string): GridRect {
+  const bang = part.lastIndexOf("!");
+  const tab = bang === -1 ? null : part.slice(0, bang).trim().replace(/^'(.*)'$/, "$1").replaceAll("''", "'");
+  if (tab !== null && tab !== snap.tab) {
+    throw new Error(`${tab} isn't the tab that was read, ${snap.tab} is. Apply { "op": "window", "tab": ${JSON.stringify(tab)}, "range": "A1:Z100" }, then run the task "pull".`);
+  }
+  try {
+    return parseA1Range(part.slice(bang + 1));
+  } catch {
+    throw new Error(`"${part}" isn't a range: give both corners, as in "A1:D20", or one cell, as in "B4".`);
+  }
+}
+
+function headLines(doc: GoogleSheet, snap: Snapshot): string[] {
+  return [
+    `# ${snap.title}`,
+    doc.localFile ? `Local file: ${doc.localFile}` : `URL: ${doc.url ?? snap.title}`,
+    `Account: ${snap.account}${snap.locale ? ` · Locale: ${snap.locale}` : ""}`,
+    `Active window: ${snap.tab} · ${doc.window.range}${formatRect(snap.range) !== doc.window.range ? ` (loaded: ${formatRect(snap.range)})` : ""}`,
+    ...(snap.tabs.length > 0 ? [`Tabs: ${snap.tabs.map((t) => `${t.title} (${t.rowCount}×${t.columnCount})`).join(", ")}`] : []),
+  ];
+}
+
+function describePart(doc: GoogleSheet, snap: Snapshot, part: string): string {
+  const grid = projectGrid(snap, doc.changes);
+  const area = askedArea(snap, part);
+  const head = [`# ${snap.title}`, `## Cells of ${formatRect(area)} (${snap.tab})`];
+  const pending = doc.changes.length ? `${doc.changes.length} pending change${doc.changes.length === 1 ? "" : "s"}: app_state without a part lists them.` : "No pending changes.";
+  return [...head, ...cellSection(doc, snap, grid, area, ANSWER_BYTES - bytesOf([...head, pending].join("\n")), true), "", pending].join("\n");
+}
+
+/**
+ * The sheet in words, short enough to reach the agent whole; `asked` is what Mirador passes from plugin API 43 on, with
+ * the A1 range the agent wrote in app_state's `part`.
+ */
+export function describeDocument(doc: GoogleSheet, asked?: { part?: string }): string {
   const lines: string[] = [];
 
   if (!doc.spreadsheetId && !doc.localFile) {
@@ -29,95 +202,10 @@ export function describeDocument(doc: GoogleSheet): string {
   }
 
   const snap = doc.snapshot;
+  if (asked?.part) return describePart(doc, snap, asked.part);
   const grid = projectGrid(snap, doc.changes);
-
-  lines.push(`# ${snap.title}`);
-  lines.push(doc.localFile ? `Local file: ${doc.localFile}` : `URL: ${doc.url ?? snap.title}`);
-  lines.push(`Account: ${snap.account}${snap.locale ? ` · Locale: ${snap.locale}` : ""}`);
-  lines.push(`Active window: ${snap.tab} · ${doc.window.range}${formatRect(snap.range) !== doc.window.range ? ` (loaded: ${formatRect(snap.range)})` : ""}`);
-  if (snap.tabs.length > 0) {
-    lines.push(`Tabs: ${snap.tabs.map((t) => `${t.title} (${t.rowCount}×${t.columnCount})`).join(", ")}`);
-  }
-
-  const windowRect = parseA1Range(doc.window.range);
-  const inWindow = (row: number, col: number) =>
-    row >= windowRect.startRow && row < windowRect.endRow && col >= windowRect.startCol && col < windowRect.endCol;
-
-  // Gather all populated/noted/formatted active cells within the agent's active window.
-  const cellRows = new Set<number>();
-  const cellCols = new Map<number, Set<number>>();
-  const addCoord = (row: number, col: number) => {
-    if (!inWindow(row, col)) return;
-    cellRows.add(row);
-    let cols = cellCols.get(row);
-    if (!cols) {
-      cols = new Set();
-      cellCols.set(row, cols);
-    }
-    cols.add(col);
-  };
-
-  // Map base snapshot cells to their current active virtual row and column.
-  const baseToVirtualRow = new Map<number, number>();
-  grid.activeRows.forEach((origin, vRow) => {
-    if (origin.kind === "base") baseToVirtualRow.set(origin.baseRow, vRow);
-  });
-  const baseToVirtualCol = new Map<number, number>();
-  grid.activeCols.forEach((origin, vCol) => {
-    if (origin.kind === "base") baseToVirtualCol.set(origin.baseCol, vCol);
-  });
-  for (const addr of Object.keys(snap.cells)) {
-    const p = parseCell(addr);
-    const vRow = baseToVirtualRow.get(p.row);
-    const vCol = baseToVirtualCol.get(p.col);
-    if (vRow !== undefined && vCol !== undefined) addCoord(vRow, vCol);
-  }
-  for (const c of doc.changes) {
-    if (c.tab !== snap.tab) continue;
-    if (c.kind === "note") {
-      const p = parseCell(c.cell);
-      addCoord(p.row, p.col);
-    } else if (c.kind === "set" || c.kind === "clear" || c.kind === "format") {
-      const [start, end] = c.range.split(":");
-      const a = parseCell(start!);
-      const b = end ? parseCell(end) : a;
-      for (let r = a.row; r <= b.row; r++) {
-        for (let col = a.col; col <= b.col; col++) addCoord(r, col);
-      }
-    }
-  }
-
-  lines.push("");
-  lines.push(`## Cells (${snap.tab})`);
-  const sortedRows = [...cellRows].sort((a, b) => a - b);
-  if (sortedRows.length === 0) {
-    lines.push("(empty window)");
-  } else {
-    for (const r of sortedRows) {
-      const cols = [...(cellCols.get(r) ?? [])].sort((a, b) => a - b);
-      const entries: string[] = [];
-      for (const col of cols) {
-        const ov = cellOverlayAt(snap, grid, doc.changes, r, col);
-        const tags = formatTags(ov.format);
-        if (ov.value.kind === "empty" && !ov.note && tags.length === 0 && !ov.valueChange) continue;
-        const addr = formatCell(r, col);
-        let desc: string;
-        if (ov.value.kind === "formula") {
-          desc = ov.formatted && ov.formatted !== ov.value.formula ? `${JSON.stringify(ov.formatted)} [formula: ${ov.value.formula}]` : `[formula: ${ov.value.formula}]`;
-        } else if (ov.value.kind === "empty") {
-          desc = "(empty)";
-        } else {
-          const shown = ov.formatted || formatCellValue(ov.value);
-          desc = ov.value.kind === "number" ? `${shown} (${ov.value.value})` : JSON.stringify(shown);
-        }
-        const extras: string[] = [...tags];
-        if (ov.note) extras.push(`note:${JSON.stringify(ov.note)}`);
-        if (ov.valueChange || ov.noteChange || ov.formatChange) extras.push("pending");
-        entries.push(`${addr}: ${desc}${extras.length ? ` {${extras.join(", ")}}` : ""}`);
-      }
-      if (entries.length) lines.push(`Row ${r + 1}: ${entries.join(" | ")}`);
-    }
-  }
+  const takesPart = asked !== undefined;
+  const head = [...headLines(doc, snap), "", `## Cells (${snap.tab})`];
 
   const allComments = snap.comments ?? [];
   const openComments = allComments.filter((t) => t.status === "OPEN");
@@ -164,8 +252,10 @@ export function describeDocument(doc: GoogleSheet): string {
   lines.push('- { "op": "insertRows", "atRow": 3, "count": 1 } | { "op": "deleteRows", "startRow": 3, "count": 1 }');
   lines.push('- { "op": "insertCols", "atCol": "B", "count": 1 } | { "op": "deleteCols", "startCol": "B", "count": 1 }');
   lines.push('- { "op": "window", "tab": "Sheet2", "range": "A1:Z100" } (then run task "pull")');
+  if (takesPart) lines.push('- To read some cells only: app_state({ "part": "A1:D20" }), or one cell in full: app_state({ "part": "B4" })');
   lines.push('- { "op": "drop", "id": "c1" }');
   lines.push("Only the user can approve changes and send them to Google Sheets.");
 
-  return lines.join("\n");
+  const room = Math.max(LEAST_CELL_BYTES, ANSWER_BYTES - bytesOf([...head, ...lines].join("\n")));
+  return [...head, ...cellSection(doc, snap, grid, parseA1Range(doc.window.range), room, takesPart), ...lines].join("\n");
 }
