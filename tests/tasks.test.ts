@@ -109,6 +109,120 @@ describe("host tasks (pull, push, sign-in)", () => {
     expect(after.changes[0]!.problem).toContain("B2 changed in Google Sheets");
   });
 
+  async function pulledLongSheet(change: Record<string, unknown>, tab = "Budget") {
+    const gc = fakeGcloud(["ana@example.com"]);
+    const resp = sampleGoogleResponse();
+    const budget = resp.sheets![0]!;
+    budget.properties.gridProperties = { rowCount: 200_000, columnCount: 60 };
+    const rows = budget.data![0]!.rowData!;
+    while (rows.length < 600) rows.push({ values: [] });
+    rows[599] = { values: [{ userEnteredValue: { stringValue: "far down" }, formattedValue: "far down" }] };
+    rows[1]!.values![55] = { userEnteredValue: { stringValue: "far right" }, formattedValue: "far right" };
+    resp.sheets!.push({ properties: { sheetId: 43, title: "Other", gridProperties: { rowCount: 10, columnCount: 5 } }, data: [] });
+    activeFake = fakeSheets(resp, ["ana@example.com"]);
+    process.env.GOOGLE_SHEETS_API_URL = activeFake.url;
+    process.env.GOOGLE_SHEETS_GCLOUD = gc.program;
+
+    let doc = applyOperation(newDocument(), { op: "link", url: "https://docs.google.com/spreadsheets/d/1testSpreadsheetIdForMiradorSheets/edit" }, agent).document;
+    const pulled = runContext(doc, agent);
+    await pull.run(pulled.ctx);
+    doc = applyOperation(pulled.getDoc(), change, agent).document;
+    doc = applyOperation(doc, { op: "approveAll" }, you).document;
+    if (tab !== "Budget") {
+      doc = applyOperation(doc, { op: "window", tab, range: "A1:E10" }, you).document;
+      const switched = runContext(doc, you);
+      await switchTab.run(switched.ctx);
+      doc = switched.getDoc();
+    }
+    const pushed = runContext(doc, you);
+    return { summary: await push.run(pushed.ctx), after: pushed.getDoc(), sent: activeFake.batches };
+  }
+
+  test("push doesn't overwrite or delete content outside the range that was read", async () => {
+    for (const [change, tab, found] of [
+      [{ op: "set", cell: "A600", value: "mine" }, "Budget", "A600"],
+      [{ op: "set", cell: "A600", value: "mine" }, "Other", "A600"],
+      [{ op: "clear", range: "A4:A601" }, "Budget", "A600"],
+      [{ op: "deleteCols", startCol: "A", count: 1 }, "Budget", "A600"],
+      [{ op: "deleteRows", startRow: 2, count: 1 }, "Budget", "BD2"],
+    ] as const) {
+      const { summary, after, sent } = await pulledLongSheet(change, tab);
+      expect([change.op, summary]).toEqual([change.op, expect.stringContaining("Nothing sent")]);
+      expect(sent).toEqual([]);
+      expect(after.changes[0]!.problem).toContain(`${found}`);
+      expect(after.changes[0]!.problem).toContain("outside the range that was read");
+      activeFake?.stop();
+      clearTaskCaches();
+    }
+  });
+
+  const approvedOnBudget = (doc: GoogleSheet, ...changes: Record<string, unknown>[]) =>
+    applyOperation(changes.reduce((current, change) => applyOperation(current, change, agent).document, doc), { op: "approveAll" }, you).document;
+
+  test("content a conflict found outside the range doesn't count as read when the change is made again", async () => {
+    const { after } = await pulledLongSheet({ op: "deleteCols", startCol: "A", count: 1 });
+    expect(after.snapshot!.cells.A600).toBeUndefined();
+    const dropped = applyOperation(after, { op: "drop", id: after.changes[0]!.id }, you).document;
+    const again = runContext(approvedOnBudget(dropped, { op: "deleteCols", startCol: "A", count: 1 }), you);
+    expect(await push.run(again.ctx)).toContain("Nothing sent");
+    expect(activeFake!.batches).toEqual([]);
+  });
+
+  test("push sees content in rows added to the sheet since its size was last read", async () => {
+    const gc = fakeGcloud(["ana@example.com"]);
+    const resp = sampleGoogleResponse();
+    const budget = resp.sheets![0]!;
+    budget.properties.gridProperties = { rowCount: 500, columnCount: 26 };
+    activeFake = fakeSheets(structuredClone(resp), ["ana@example.com"]);
+    process.env.GOOGLE_SHEETS_API_URL = activeFake.url;
+    process.env.GOOGLE_SHEETS_GCLOUD = gc.program;
+    const linked = applyOperation(newDocument(), { op: "link", url: "https://docs.google.com/spreadsheets/d/1testSpreadsheetIdForMiradorSheets/edit" }, agent).document;
+    const pulled = runContext(linked, agent);
+    await pull.run(pulled.ctx);
+
+    budget.properties.gridProperties = { rowCount: 1000, columnCount: 26 };
+    const rows = budget.data![0]!.rowData!;
+    while (rows.length < 599) rows.push({ values: [] });
+    rows.push({ values: [{ userEnteredValue: { stringValue: "new row" }, formattedValue: "new row" }] });
+    activeFake.spreadsheet = resp;
+    const pushed = runContext(approvedOnBudget(pulled.getDoc(), { op: "set", cell: "A600", value: "mine" }), you);
+    expect(await push.run(pushed.ctx)).toContain("Nothing sent");
+    expect(pushed.getDoc().changes[0]!.problem).toContain('A600 already has "new row"');
+  });
+
+  test("push reads far-apart targets on their own, not the millions of cells between them", async () => {
+    await pulledLongSheet({ op: "deleteRows", startRow: 2, count: 1 });
+    activeFake!.requests.length = 0;
+    const doc = runContext(applyOperation(newDocument(), { op: "link", url: "https://docs.google.com/spreadsheets/d/1testSpreadsheetIdForMiradorSheets/edit" }, agent).document, agent);
+    await pull.run(doc.ctx);
+    activeFake!.requests.length = 0;
+    const far = approvedOnBudget(doc.getDoc(), { op: "set", cell: "A100000", value: "a" }, { op: "set", cell: "A100001", value: "b" }, { op: "set", cell: "BH3", value: "c" });
+    await push.run(runContext(far, you).ctx);
+    const ranges = activeFake!.requests.flatMap(({ search }) => new URLSearchParams(search).get("ranges")?.split("!").at(-1) ?? []);
+    expect(ranges.filter((range) => range !== "A1:AZ500").sort()).toEqual(["A100000:A100001", "BH3"]);
+  });
+
+  test("push writes to the right row near the end of the range while rows above it are deleted", async () => {
+    const { after } = await pulledLongSheet({ op: "set", cell: "B700", value: "mine" });
+    const sentBefore = activeFake!.batches.length;
+    const both = runContext(approvedOnBudget(after, { op: "deleteRows", startRow: 4, count: 10 }, { op: "set", cell: "A495", value: "last" }), you);
+    expect(await push.run(both.ctx)).toContain("Sent 2 changes");
+    expect(JSON.stringify(activeFake!.batches[sentBefore])).toContain('"rowIndex":494');
+
+    const pendingDelete = applyOperation(both.getDoc(), { op: "deleteRows", startRow: 4, count: 15 }, agent).document;
+    const set = applyOperation(pendingDelete, { op: "set", cell: "A586", value: "mine" }, agent).document;
+    const onlySet = applyOperation(set, { op: "approve", id: set.changes.at(-1)!.id }, you).document;
+    const third = runContext(onlySet, you);
+    expect(await push.run(third.ctx)).toContain("Sent 1 change");
+    expect(JSON.stringify(activeFake!.batches.at(-1)), "row 586 is row 601 until the pending deletion is sent").toContain('"rowIndex":600');
+  });
+
+  test("push writes to empty cells outside the range that was read", async () => {
+    const { summary, sent } = await pulledLongSheet({ op: "set", cell: "B700", value: "mine" });
+    expect(summary).toContain("Sent 1 change");
+    expect(sent).toHaveLength(1);
+  });
+
   test("sign-in task runs gcloud auth login and reports signed-in account", async () => {
     const gc = fakeGcloud([]);
     writeFileSync(join(gc.folder, "next-sign-in"), "ana@example.com\n");

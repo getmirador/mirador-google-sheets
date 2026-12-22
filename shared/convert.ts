@@ -213,16 +213,15 @@ export function snapshotOf(
   const title = gridResponse.properties?.title ?? metadataResponse?.properties?.title ?? "Untitled spreadsheet";
   const locale = gridResponse.properties?.locale ?? metadataResponse?.properties?.locale ?? null;
 
-  const metaSheets = metadataResponse?.sheets ?? gridResponse.sheets ?? [];
-  const tabs: TabMeta[] = metaSheets.map((s) => ({
-    sheetId: s.properties.sheetId,
-    title: s.properties.title,
-    rowCount: s.properties.gridProperties?.rowCount ?? 1000,
-    columnCount: s.properties.gridProperties?.columnCount ?? 26,
-  }));
-
   const target = gridResponse.sheets?.[0];
   if (!target) throw new Error("Google Sheets returned no sheet data for the requested tab and range.");
+
+  const metaSheets = metadataResponse?.sheets ?? gridResponse.sheets ?? [];
+  const tabs: TabMeta[] = metaSheets.map(({ properties: listed }) => {
+    // The list of tabs can be minutes old, where the tab that was read has its size as of now.
+    const { sheetId, title: tabTitle, gridProperties } = listed.sheetId === target.properties.sheetId ? target.properties : listed;
+    return { sheetId, title: tabTitle, rowCount: gridProperties?.rowCount ?? 1000, columnCount: gridProperties?.columnCount ?? 26 };
+  });
 
   const rect: GridRect = parseA1Range(requestedRange);
   const cells: Record<string, CellSnapshot> = {};

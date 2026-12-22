@@ -100,6 +100,18 @@ export function rectContains(outer: GridRect, inner: GridRect): boolean {
   );
 }
 
+/** The smallest rectangle with both in it. */
+export function rectAround(a: GridRect, b: GridRect): GridRect {
+  return {
+    startRow: Math.min(a.startRow, b.startRow),
+    endRow: Math.max(a.endRow, b.endRow),
+    startCol: Math.min(a.startCol, b.startCol),
+    endCol: Math.max(a.endCol, b.endCol),
+  };
+}
+
+export const cellCount = (rect: GridRect): number => (rect.endRow - rect.startRow) * (rect.endCol - rect.startCol);
+
 export function rectCells(rect: GridRect): Array<CellCoord & { address: string }> {
   const out: Array<CellCoord & { address: string }> = [];
   for (let row = rect.startRow; row < rect.endRow; row++) {

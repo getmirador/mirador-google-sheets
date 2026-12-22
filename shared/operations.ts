@@ -6,6 +6,7 @@ import {
   indexToCol,
   parseA1Range,
   parseCell,
+  rectAround,
   rectCells,
   rectCols,
   rectRows,
@@ -485,19 +486,12 @@ function mergeTabSnapshot(prev: Snapshot | null, incoming: Snapshot): Snapshot {
   }
   Object.assign(cells, incoming.cells);
 
-  const unionRange: GridRect = {
-    startRow: Math.min(prev.range.startRow, incoming.range.startRow),
-    endRow: Math.max(prev.range.endRow, incoming.range.endRow),
-    startCol: Math.min(prev.range.startCol, incoming.range.startCol),
-    endCol: Math.max(prev.range.endCol, incoming.range.endCol),
-  };
-
   const colWidths = { ...(prev.colWidths ?? {}), ...(incoming.colWidths ?? {}) };
   const rowHeights = { ...(prev.rowHeights ?? {}), ...(incoming.rowHeights ?? {}) };
 
   return {
     ...incoming,
-    range: unionRange,
+    range: rectAround(prev.range, incoming.range),
     cells,
     merges: incoming.merges ?? prev.merges,
     frozenRows: incoming.frozenRows ?? prev.frozenRows,

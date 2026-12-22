@@ -1,4 +1,4 @@
-import { formatCell, indexToCol, parseA1Range, parseCell, rectCells } from "./a1.ts";
+import { cellCount, formatCell, indexToCol, parseA1Range, parseCell, rectAround, rectCells, rectContains, type GridRect } from "./a1.ts";
 import { hexToRgb, type GoogleExtendedValue } from "./convert.ts";
 import {
   EMPTY_VALUE,
@@ -128,6 +128,76 @@ function formatDiffers(expected: CellFormat, actual: CellFormat): string | null 
   return null;
 }
 
+interface Span {
+  start: number;
+  end: number;
+}
+
+/** The span of ascending row or column indexes, cut to a tab of `size` of them, or null when none is left. */
+function spanWithin(size: number, indexes: number[]): Span | null {
+  const start = indexes[0];
+  const last = indexes.at(-1);
+  return start === undefined || last === undefined || start >= size ? null : { start, end: Math.min(last + 1, size) };
+}
+
+/** Up to this many cells, ranges near each other are read at once, with what lies between them. */
+const JOINED_READ_CELLS = 20_000;
+
+function joinNearby(ranges: GridRect[], range: GridRect): GridRect[] {
+  const near = ranges.findIndex((other) => cellCount(rectAround(other, range)) <= Math.max(JOINED_READ_CELLS, cellCount(other), cellCount(range)));
+  return near === -1 ? [...ranges, range] : ranges.with(near, rectAround(ranges[near]!, range));
+}
+
+/** The ranges outside the one `fresh` was read from where the approved changes on this tab write, delete or insert. */
+export function unreadTargets(document: GoogleSheet, fresh: Snapshot): GridRect[] {
+  if (!document.snapshot) return [];
+  const grid = projectGrid(document.snapshot, document.changes);
+  const tab = fresh.tabs.find(({ title }) => title === fresh.tab);
+  const rowCount = tab?.rowCount ?? fresh.range.endRow;
+  const colCount = tab?.columnCount ?? fresh.range.endCol;
+
+  const targetOf = (change: Change): { rows: Span | null; cols: Span | null } | null => {
+    switch (change.kind) {
+      case "deleteRows":
+        return { rows: spanWithin(rowCount, grid.deleteTargets.get(change.id) ?? []), cols: { start: 0, end: colCount } };
+      case "deleteCols":
+        return { rows: { start: 0, end: rowCount }, cols: spanWithin(colCount, grid.deleteColTargets.get(change.id) ?? []) };
+      case "insertRows":
+      case "insertCols": {
+        const anchors = Object.keys(change.anchorBefore).map(parseCell);
+        const ascending = (indexes: number[]) => indexes.toSorted((a, b) => a - b);
+        return { rows: spanWithin(rowCount, ascending(anchors.map(({ row }) => row))), cols: spanWithin(colCount, ascending(anchors.map(({ col }) => col))) };
+      }
+      case "set":
+      case "clear":
+      case "format":
+      case "note": {
+        const rect = parseA1Range(change.kind === "note" ? change.cell : change.range);
+        const baseRows = grid.activeRows.slice(rect.startRow, rect.endRow).flatMap((row) => (row.kind === "base" ? [row.baseRow] : []));
+        const baseCols = grid.activeCols.slice(rect.startCol, rect.endCol).flatMap((col) => (col.kind === "base" ? [col.baseCol] : []));
+        return { rows: spanWithin(rowCount, baseRows), cols: spanWithin(colCount, baseCols) };
+      }
+      default:
+        return null;
+    }
+  };
+
+  return document.changes
+    .filter((change) => change.approved && change.tab === fresh.tab)
+    .map(targetOf)
+    .flatMap((target): GridRect[] =>
+      target?.rows && target.cols
+        ? [{ startRow: target.rows.start, endRow: target.rows.end, startCol: target.cols.start, endCol: target.cols.end }]
+        : [],
+    )
+    .filter((target) => !rectContains(fresh.range, target))
+    .reduce<GridRect[]>(joinNearby, []);
+}
+
+function wasRead(fresh: Snapshot, address: string): boolean {
+  return rectContains(fresh.range, parseA1Range(address));
+}
+
 /**
  * Verifies every approved change against a freshly pulled snapshot, keeps conflicted changes pending with a note,
  * and compiles all safe approved changes into one ordered `spreadsheets.batchUpdate` request list:
@@ -185,7 +255,9 @@ export function planPush(document: GoogleSheet, fresh: Snapshot): PushPlan {
           const freshVals = rowValuesAtBase(fresh, baseRow);
           for (const [addr, actual] of Object.entries(freshVals)) {
             if (!checkedAddrs.has(addr) && actual.kind !== "empty") {
-              conflict = `Row ${baseRow + 1} gained new content in ${addr} ("${formatCellValue(actual)}") in Google Sheets.`;
+              conflict = wasRead(fresh, addr)
+                ? `Row ${baseRow + 1} gained new content in ${addr} ("${formatCellValue(actual)}") in Google Sheets.`
+                : `Row ${baseRow + 1} also has "${formatCellValue(actual)}" in ${addr}, outside the range that was read. Drop this change, read a range with ${addr} in it, then delete the row again.`;
               break;
             }
           }
@@ -229,7 +301,9 @@ export function planPush(document: GoogleSheet, fresh: Snapshot): PushPlan {
           const freshVals = colValuesAtBase(fresh, baseCol);
           for (const [addr, actual] of Object.entries(freshVals)) {
             if (!checkedAddrs.has(addr) && actual.kind !== "empty") {
-              conflict = `Column ${indexToCol(baseCol)} gained new content in ${addr} ("${formatCellValue(actual)}") in Google Sheets.`;
+              conflict = wasRead(fresh, addr)
+                ? `Column ${indexToCol(baseCol)} gained new content in ${addr} ("${formatCellValue(actual)}") in Google Sheets.`
+                : `Column ${indexToCol(baseCol)} also has "${formatCellValue(actual)}" in ${addr}, outside the range that was read. Drop this change, read a range with ${addr} in it, then delete the column again.`;
               break;
             }
           }
@@ -272,7 +346,10 @@ export function planPush(document: GoogleSheet, fresh: Snapshot): PushPlan {
           const actual = baseCellAt(fresh, origins.rowOrigin.baseRow, origins.colOrigin.baseCol)?.input ?? EMPTY_VALUE;
           if (!cellValuesEqual(expected, actual)) {
             const liveAddr = formatCell(origins.rowOrigin.baseRow, origins.colOrigin.baseCol);
-            conflict = `${liveAddr} changed in Google Sheets (now "${formatCellValue(actual) || "(empty)"}" instead of "${formatCellValue(expected) || "(empty)"}").`;
+            conflict =
+              expected.kind === "empty" && !wasRead(fresh, liveAddr)
+                ? `${liveAddr} already has "${formatCellValue(actual)}" in Google Sheets, outside the range that was read. Drop this change, read a range with ${liveAddr} in it, then make it again.`
+                : `${liveAddr} changed in Google Sheets (now "${formatCellValue(actual) || "(empty)"}" instead of "${formatCellValue(expected) || "(empty)"}").`;
             break;
           }
         }
@@ -327,7 +404,7 @@ export function planPush(document: GoogleSheet, fresh: Snapshot): PushPlan {
   const rowOpsUndo: SentRowUndo[] = [];
   const colOpsUndo: SentColUndo[] = [];
 
-  const simRows = Math.max(grid.activeRows.length + 10, fresh.range.endRow + 10);
+  const simRows = Math.max(grid.displayRows.length, fresh.range.endRow) + 10;
   const liveRows: RowOrigin[] = [];
   for (let r = 0; r < simRows; r++) liveRows.push({ kind: "base", baseRow: r });
 
@@ -387,7 +464,7 @@ export function planPush(document: GoogleSheet, fresh: Snapshot): PushPlan {
     }
   }
 
-  const simCols = Math.max(grid.activeCols.length + 10, fresh.range.endCol + 10);
+  const simCols = Math.max(grid.displayCols.length, fresh.range.endCol) + 10;
   const liveCols: ColOrigin[] = [];
   for (let col = 0; col < simCols; col++) liveCols.push({ kind: "base", baseCol: col });
 

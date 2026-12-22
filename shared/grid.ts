@@ -119,26 +119,30 @@ export function baseCellAt(snapshot: Snapshot, baseRow: number, baseCol: number)
 function initialBounds(snapshot: Snapshot, changes: Change[]): { rowCount: number; colCount: number } {
   let maxRow = Math.max(snapshot.range.endRow, 20);
   let maxCol = Math.max(snapshot.range.endCol, 12);
-  for (const c of changes) {
-    if (c.tab !== snapshot.tab) continue;
-    if (c.kind === "insertRows") maxRow = Math.max(maxRow, c.atRow + c.count + 5);
-    else if (c.kind === "deleteRows") maxRow = Math.max(maxRow, c.startRow + c.count + 5);
-    else if (c.kind === "insertCols") maxCol = Math.max(maxCol, c.atColIndex + c.count + 5);
-    else if (c.kind === "deleteCols") maxCol = Math.max(maxCol, c.startColIndex + c.count + 5);
+  const onThisTab = changes.filter(({ tab }) => tab === snapshot.tab);
+  // A change is placed on the rows and columns left by the pending deletions, so it can lie that much further down or right.
+  const deletedRows = onThisTab.reduce((count, c) => count + (c.kind === "deleteRows" ? c.count : 0), 0);
+  const deletedCols = onThisTab.reduce((count, c) => count + (c.kind === "deleteCols" ? c.count : 0), 0);
+  const reach = (endRow: number, endCol: number) => {
+    maxRow = Math.max(maxRow, endRow + deletedRows);
+    maxCol = Math.max(maxCol, endCol + deletedCols);
+  };
+  for (const c of onThisTab) {
+    if (c.kind === "insertRows") reach(c.atRow + c.count + 5, 0);
+    else if (c.kind === "deleteRows") reach(c.startRow + c.count + 5, 0);
+    else if (c.kind === "insertCols") reach(0, c.atColIndex + c.count + 5);
+    else if (c.kind === "deleteCols") reach(0, c.startColIndex + c.count + 5);
     else if (c.kind === "note" || c.kind === "comment") {
       const p = parseCell(c.cell);
-      maxRow = Math.max(maxRow, p.row + 2);
-      maxCol = Math.max(maxCol, p.col + 2);
+      reach(p.row + 2, p.col + 2);
     } else if (c.kind === "reply" || c.kind === "resolveComment") {
       if (c.cell) {
         const p = parseCell(c.cell);
-        maxRow = Math.max(maxRow, p.row + 2);
-        maxCol = Math.max(maxCol, p.col + 2);
+        reach(p.row + 2, p.col + 2);
       }
     } else {
       const r = parseA1Range(c.range);
-      maxRow = Math.max(maxRow, r.endRow + 2);
-      maxCol = Math.max(maxCol, r.endCol + 2);
+      reach(r.endRow + 2, r.endCol + 2);
     }
   }
   return { rowCount: maxRow, colCount: maxCol };

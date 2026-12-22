@@ -1,7 +1,8 @@
 import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { GoogleSpreadsheetResponse } from "../shared/convert.ts";
+import { type GridRect, parseA1Range } from "../shared/a1.ts";
+import type { GoogleSheetData, GoogleSpreadsheetResponse } from "../shared/convert.ts";
 
 export interface FakeSheets {
   url: string;
@@ -14,6 +15,19 @@ export interface FakeSheets {
   /** When set, the next request bearing this token gets HTTP 401 once (simulating an expired cached token). */
   expireNextToken: string | null;
   stop(): void;
+}
+
+/** The cells of a sheet that lie in the asked range, as the real API answers. */
+function cropped(sheet: GoogleSheetData, range: GridRect): GoogleSheetData {
+  return {
+    ...sheet,
+    data: (sheet.data ?? []).map((grid) => ({
+      ...grid,
+      startRow: range.startRow,
+      startColumn: range.startCol,
+      rowData: (grid.rowData ?? []).slice(range.startRow, range.endRow).map((row) => ({ ...row, values: row.values?.slice(range.startCol, range.endCol) })),
+    })),
+  };
 }
 
 /** A fake Google Sheets v4 server serving one spreadsheet to accounts in `readers`, recording every batchUpdate. */
@@ -50,10 +64,11 @@ export function fakeSheets(spreadsheet: GoogleSpreadsheetResponse, readers: stri
           return Response.json({ error: { message: "Backend Error" } }, { status: 500 });
         }
         const ranges = url.searchParams.get("ranges");
-        if (ranges && ranges.includes("!") && fake.spreadsheet.sheets) {
-          const rawTab = ranges.split("!")[0]!.replace(/^'|'$/g, "").replace(/''/g, "'");
-          const match = fake.spreadsheet.sheets.find((s) => s.properties.title === rawTab);
-          if (match) return Response.json({ ...fake.spreadsheet, sheets: [match] });
+        if (ranges && fake.spreadsheet.sheets) {
+          const [range, quotedTab] = ranges.split("!").reverse();
+          const tab = quotedTab?.replace(/^'|'$/g, "").replace(/''/g, "'");
+          const match = fake.spreadsheet.sheets.find((s) => tab === undefined || s.properties.title === tab);
+          if (match) return Response.json({ ...fake.spreadsheet, sheets: [cropped(match, parseA1Range(range!))] });
         }
         return Response.json(fake.spreadsheet);
       }

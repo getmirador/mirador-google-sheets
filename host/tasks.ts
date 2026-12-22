@@ -3,7 +3,7 @@ import type { AppTask, AppTaskContext } from "../mirador/api.ts";
 import { formatQualifiedRange, formatRect, indexToCol, parseA1Range, rectContains } from "../shared/a1.ts";
 import { snapshotOf, type GoogleSpreadsheetResponse } from "../shared/convert.ts";
 import { DEFAULT_RANGE, type GoogleSheet, type LastSend, type Snapshot, type TabMeta } from "../shared/document.ts";
-import { planPush, planUndoSend } from "../shared/push.ts";
+import { planPush, planUndoSend, unreadTargets } from "../shared/push.ts";
 import { SIGN_IN } from "../shared/sign-in.ts";
 import {
   batchUpdate,
@@ -65,6 +65,7 @@ async function read(
   tabOverride?: string | null,
   rangeOverride?: string,
   useCache = false,
+  keepForTab = true,
 ): Promise<{ snapshot: Snapshot; token: string }> {
   if (!document.spreadsheetId) {
     throw new Error('No sheet is linked yet: apply { "op": "link", "url": "<the sheet\'s address>" } first.');
@@ -105,7 +106,7 @@ async function read(
     try {
       const { meta, grid } = await fetchWithToken(token);
       const snapshot = snapshotOf(grid, meta, targetRange, account, Date.now());
-      tabSnapshotCache.set(googleTabKey(document.spreadsheetId, snapshot.tab), { snapshot });
+      if (keepForTab) tabSnapshotCache.set(googleTabKey(document.spreadsheetId, snapshot.tab), { snapshot });
       return { snapshot, token };
     } catch (error) {
       if (error instanceof GoogleError && error.status === 401) {
@@ -115,7 +116,7 @@ async function read(
           token = await tokenFor(account, true);
           const { meta, grid } = await fetchWithToken(token);
           const snapshot = snapshotOf(grid, meta, targetRange, account, Date.now());
-          tabSnapshotCache.set(googleTabKey(document.spreadsheetId, snapshot.tab), { snapshot });
+          if (keepForTab) tabSnapshotCache.set(googleTabKey(document.spreadsheetId, snapshot.tab), { snapshot });
           return { snapshot, token };
         } catch (retryError) {
           if (!(retryError instanceof GoogleError) || ![401, 403, 404].includes(retryError.status)) throw retryError;
@@ -237,17 +238,23 @@ export const push: AppTask<GoogleSheet> = {
       const tabName = approvedTabs[i]!;
       const isCurrentTab = tabName === activeTab;
       const tabRange = isCurrentTab ? formatRect(document.snapshot.range) : wholeRangeForTab(document.snapshot.tabs, tabName);
-      let fresh: Snapshot;
-      if (document.localFile) {
-        fresh = await readXlsxSnapshot(file(document.localFile), { tab: tabName, range: tabRange }, Date.now(), tabName);
-      } else {
-        const res = await read(document, signal, tabName, tabRange, true);
-        fresh = res.snapshot;
+      const readRange = async (range: string, keepForTab = true): Promise<Snapshot> => {
+        if (document.localFile) return readXlsxSnapshot(file(document.localFile), { tab: tabName, range }, Date.now(), tabName);
+        const res = await read(document, signal, tabName, range, true, keepForTab);
         token = res.token;
-      }
-      if (isCurrentTab) activeFresh = fresh;
+        return res.snapshot;
+      };
+      const documentOn = (snapshot: Snapshot) => (isCurrentTab ? document : { ...document, snapshot });
 
-      const plan = planPush(isCurrentTab ? document : { ...document, snapshot: fresh }, fresh);
+      const fresh = await readRange(tabRange);
+      if (isCurrentTab) activeFresh = fresh;
+      // Only the conflict check sees what lies outside the document's range: kept in it, a retry would take it for read.
+      const checked = { ...fresh, cells: { ...fresh.cells } };
+      for (const unread of unreadTargets(documentOn(fresh), fresh)) {
+        Object.assign(checked.cells, (await readRange(formatRect(unread), false)).cells);
+      }
+
+      const plan = planPush(documentOn(fresh), checked);
       allSent.push(...plan.sent);
       Object.assign(allProblems, plan.problems);
       if (plan.requests.length > 0) {
