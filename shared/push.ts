@@ -148,13 +148,23 @@ function joinNearby(ranges: GridRect[], range: GridRect): GridRect[] {
   return near === -1 ? [...ranges, range] : ranges.with(near, rectAround(ranges[near]!, range));
 }
 
+/** The targets outside the range `fresh` was read from, those near each other joined. */
+const unreadOf = (targets: GridRect[], fresh: Snapshot): GridRect[] =>
+  targets.filter((target) => !rectContains(fresh.range, target)).reduce<GridRect[]>(joinNearby, []);
+
+const rectOf = ({ rows, cols }: { rows: Span | null; cols: Span | null }): GridRect[] =>
+  rows && cols ? [{ startRow: rows.start, endRow: rows.end, startCol: cols.start, endCol: cols.end }] : [];
+
+const tabSizeOf = (fresh: Snapshot): { rowCount: number; colCount: number } => {
+  const tab = fresh.tabs.find(({ title }) => title === fresh.tab);
+  return { rowCount: tab?.rowCount ?? fresh.range.endRow, colCount: tab?.columnCount ?? fresh.range.endCol };
+};
+
 /** The ranges outside the one `fresh` was read from where the approved changes on this tab write, delete or insert. */
 export function unreadTargets(document: GoogleSheet, fresh: Snapshot): GridRect[] {
   if (!document.snapshot) return [];
   const grid = projectGrid(document.snapshot, document.changes);
-  const tab = fresh.tabs.find(({ title }) => title === fresh.tab);
-  const rowCount = tab?.rowCount ?? fresh.range.endRow;
-  const colCount = tab?.columnCount ?? fresh.range.endCol;
+  const { rowCount, colCount } = tabSizeOf(fresh);
 
   const targetOf = (change: Change): { rows: Span | null; cols: Span | null } | null => {
     switch (change.kind) {
@@ -182,16 +192,25 @@ export function unreadTargets(document: GoogleSheet, fresh: Snapshot): GridRect[
     }
   };
 
-  return document.changes
-    .filter((change) => change.approved && change.tab === fresh.tab)
-    .map(targetOf)
-    .flatMap((target): GridRect[] =>
-      target?.rows && target.cols
-        ? [{ startRow: target.rows.start, endRow: target.rows.end, startCol: target.cols.start, endCol: target.cols.end }]
-        : [],
-    )
-    .filter((target) => !rectContains(fresh.range, target))
-    .reduce<GridRect[]>(joinNearby, []);
+  const targets = document.changes.filter((change) => change.approved && change.tab === fresh.tab).flatMap((change) => {
+    const target = targetOf(change);
+    return target ? rectOf(target) : [];
+  });
+  return unreadOf(targets, fresh);
+}
+
+/** The ranges outside the one `fresh` was read from that undoing a send writes again or deletes. */
+export function unreadUndoTargets(lastSend: LastSend, fresh: Snapshot): GridRect[] {
+  const { rowCount, colCount } = tabSizeOf(fresh);
+  const inserted = ({ startIndex, count }: SentRowUndo | SentColUndo, size: number) => spanWithin(size, [startIndex, startIndex + count - 1]);
+  return unreadOf(
+    [
+      ...lastSend.cells.map(({ row, col }) => ({ rows: spanWithin(rowCount, [row]), cols: spanWithin(colCount, [col]) })),
+      ...lastSend.rowOps.filter(({ kind }) => kind === "insertRows").map((op) => ({ rows: inserted(op, rowCount), cols: { start: 0, end: colCount } })),
+      ...(lastSend.colOps ?? []).filter(({ kind }) => kind === "insertCols").map((op) => ({ rows: { start: 0, end: rowCount }, cols: inserted(op, colCount) })),
+    ].flatMap(rectOf),
+    fresh,
+  );
 }
 
 function wasRead(fresh: Snapshot, address: string): boolean {

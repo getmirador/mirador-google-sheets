@@ -1,9 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { AppAuthor, AppTaskContext } from "../mirador/api.ts";
+import type { AppAuthor, AppTask, AppTaskContext } from "../mirador/api.ts";
 import { clearTaskCaches, pull, push, signInTask, switchTab, undoSend } from "../host/tasks.ts";
+import { parseA1Range } from "../shared/a1.ts";
+import type { GoogleSpreadsheetResponse } from "../shared/convert.ts";
+import { describeDocument } from "../shared/describe.ts";
 import { newDocument, type GoogleSheet } from "../shared/document.ts";
+import { projectGrid, visibleGridBounds } from "../shared/grid.ts";
 import { applyOperation } from "../shared/operations.ts";
 import { fakeGcloud, fakeSheets, type FakeSheets } from "./fake-sheets.ts";
 import { sampleGoogleResponse } from "./sheet.test.ts";
@@ -221,6 +225,91 @@ describe("host tasks (pull, push, sign-in)", () => {
     const { summary, sent } = await pulledLongSheet({ op: "set", cell: "B700", value: "mine" });
     expect(summary).toContain("Sent 1 change");
     expect(sent).toHaveLength(1);
+  });
+
+  const budgetRows = (sheet: GoogleSpreadsheetResponse) => sheet.sheets![0]!.data![0]!.rowData!;
+  const text = (value: string) => ({ userEnteredValue: { stringValue: value }, formattedValue: value });
+
+  /** A tab of 200,000 rows whose A5001 says "far down", read from A1 to Z100. */
+  async function bigSheetReadAtItsStart() {
+    const gc = fakeGcloud(["ana@example.com"]);
+    const sheet = sampleGoogleResponse();
+    sheet.sheets![0]!.properties.gridProperties = { rowCount: 200_000, columnCount: 60 };
+    const rows = budgetRows(sheet);
+    while (rows.length < 5000) rows.push({ values: [] });
+    rows.push({ values: [text("far down")] });
+    activeFake = fakeSheets(sheet, ["ana@example.com"]);
+    process.env.GOOGLE_SHEETS_API_URL = activeFake.url;
+    process.env.GOOGLE_SHEETS_GCLOUD = gc.program;
+    const linked = applyOperation(newDocument(), { op: "link", url: "https://docs.google.com/spreadsheets/d/1testSpreadsheetIdForMiradorSheets/edit", range: "A1:Z100" }, agent).document;
+    return { doc: await ran(pull, linked, agent), sheet };
+  }
+
+  async function ran(task: AppTask<GoogleSheet>, doc: GoogleSheet, author: AppAuthor): Promise<GoogleSheet> {
+    const { ctx, getDoc } = runContext(doc, author);
+    await task.run(ctx);
+    return getDoc();
+  }
+
+  const pulledWindow = (doc: GoogleSheet, range: string) => ran(pull, applyOperation(doc, { op: "window", range }, agent).document, agent);
+  const rangesRead = () => activeFake!.requests.flatMap(({ search }) => new URLSearchParams(search).get("ranges")?.split("!").at(-1) ?? []);
+
+  test("pulling a range near what is loaded keeps that in the user's grid, and the cells between them are read too", async () => {
+    const { doc, sheet } = await bigSheetReadAtItsStart();
+    budgetRows(sheet)[149] = { values: [text("between")] };
+    const near = await pulledWindow(doc, "A200:Z300");
+    expect(near.window.range).toBe("A200:Z300");
+    expect(near.snapshot!.range).toEqual(parseA1Range("A1:Z300"));
+    expect([near.snapshot!.cells.A2?.formatted, near.snapshot!.cells.A150?.formatted]).toEqual(["Apples", "between"]);
+    expect(describeDocument(near, {})).toContain("## Cells (Budget)\n(empty)");
+    const narrower = await pulledWindow(near, "B2:B4");
+    expect(narrower.snapshot!.range).toEqual(parseA1Range("A1:Z300"));
+  });
+
+  test("pulling a far range reads only that, and the cells before it aren't taken for empty", async () => {
+    const { doc } = await bigSheetReadAtItsStart();
+    activeFake!.requests.length = 0;
+    const far = await pulledWindow(doc, "A5000:Z5100");
+    expect(rangesRead()).toEqual(["A5000:Z5100"]);
+    expect(far.snapshot!.range).toEqual(parseA1Range("A5000:Z5100"));
+    expect(Object.keys(far.snapshot!.cells)).toEqual(["A5001"]);
+    expect(describeDocument(far, { part: "A1:B4" })).toContain("(nothing read here)");
+    const drawn = visibleGridBounds(far.snapshot!, projectGrid(far.snapshot!, []), []);
+    expect(drawn.startRow).toBe(4999);
+    expect(drawn.endRow - drawn.startRow).toBeLessThan(200);
+  });
+
+  test("an approved change is checked and sent from its own cells after the agent pulled a far range", async () => {
+    const { doc, sheet } = await bigSheetReadAtItsStart();
+    const far = await pulledWindow(approvedOnBudget(doc, { op: "set", cell: "B2", value: 99 }, { op: "set", cell: "C2", value: "new" }), "A5000:Z5100");
+    const sent = await ran(push, far, you);
+    expect(sent.changes).toEqual([]);
+    expect(activeFake!.batches).toHaveLength(1);
+
+    budgetRows(sheet)[1]!.values![1] = { userEnteredValue: { numberValue: 12 }, formattedValue: "$12.00" };
+    const conflicted = await ran(push, far, you);
+    expect(conflicted.changes.map(({ id, problem }) => [id, problem?.includes("B2 changed in Google Sheets")])).toEqual([["c1", true]]);
+  });
+
+  test("undoing a send sees what a collaborator wrote in a cleared cell the window has left", async () => {
+    const { doc, sheet } = await bigSheetReadAtItsStart();
+    const sent = await ran(push, approvedOnBudget(doc, { op: "clear", range: "B2" }), you);
+    const far = await pulledWindow(sent, "A5000:Z5100");
+    budgetRows(sheet)[1]!.values![1] = { userEnteredValue: { numberValue: 777 }, formattedValue: "777" };
+    await expect(undoSend.run(runContext(far, you).ctx)).rejects.toThrow("B2 changed since the send");
+    expect(activeFake!.batches).toHaveLength(1);
+
+    budgetRows(sheet)[1]!.values![1] = {};
+    const undone = await ran(undoSend, far, you);
+    expect(JSON.stringify(activeFake!.batches[1]!.requests)).toContain('"numberValue":10.5');
+    expect(undone.snapshot!.range).toEqual(parseA1Range("A5000:Z5100"));
+  });
+
+  test("undoing a send keeps an inserted row that gained content outside the range that was read", async () => {
+    const { doc, sheet } = await bigSheetReadAtItsStart();
+    const sent = await ran(push, approvedOnBudget(doc, { op: "insertRows", atRow: 3, count: 1 }), you);
+    budgetRows(sheet).splice(2, 0, { values: [...Array.from({ length: 55 }, () => ({})), text("mine now")] });
+    await expect(undoSend.run(runContext(sent, you).ctx)).rejects.toThrow("inserted row 3 gained new content in BD3");
   });
 
   test("sign-in task runs gcloud auth login and reports signed-in account", async () => {

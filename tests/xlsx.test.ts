@@ -133,6 +133,32 @@ describe("local .xlsx workbooks", () => {
     }
   });
 
+  test("saving and undoing read the loaded cells again, wherever the agent's window is", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "mirador-xlsx-window-"));
+    try {
+      await createSampleXlsx(join(dir, "budget.xlsx"));
+      const pulled = makeCtx(dir, newDocument("budget.xlsx"), agent);
+      await pull.run(pulled.ctx);
+      const edited = [
+        { op: "set", cell: "B2", value: 99 },
+        { op: "approveAll" },
+        { op: "window", range: "A4:A4" },
+      ].reduce((doc, op) => applyOperation(doc, op, you).document, pulled.getDoc());
+
+      const saved = makeCtx(dir, edited, you);
+      await push.run(saved.ctx);
+      expect(saved.getDoc().snapshot?.range).toEqual(pulled.getDoc().snapshot!.range);
+      expect(saved.getDoc().snapshot?.cells.B2?.input).toEqual({ kind: "number", value: 99 });
+
+      const undone = makeCtx(dir, applyOperation(saved.getDoc(), { op: "window", range: "A4:A4" }, agent).document, you);
+      await undoSend.run(undone.ctx);
+      expect(undone.getDoc().snapshot?.cells.B2?.input).toEqual({ kind: "number", value: 10.5 });
+      expect(undone.getDoc().snapshot?.range).toEqual(pulled.getDoc().snapshot!.range);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("supports insertCols and undo-send on a local .xlsx workbook while preserving cell notes", async () => {
     const dir = mkdtempSync(join(tmpdir(), "mirador-xlsx-cols-"));
     try {

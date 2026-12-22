@@ -8,7 +8,7 @@ import {
   type Change,
   type Snapshot,
 } from "../shared/document.ts";
-import { cellOverlayAt, visibleGridBounds, type ProjectedGrid } from "../shared/grid.ts";
+import { cellOverlayAt, drawnBaseArea, isDrawn, type ProjectedGrid } from "../shared/grid.ts";
 
 interface ScrollRequest {
   cell: string;
@@ -19,6 +19,7 @@ interface ScrollRequest {
 interface GridProps {
   snapshot: Snapshot;
   grid: ProjectedGrid;
+  bounds: GridRect;
   changes: Change[];
   isLocalFile: boolean;
   busy: boolean;
@@ -101,6 +102,7 @@ interface MergeSpanInfo {
 export function Grid({
   snapshot,
   grid,
+  bounds,
   changes,
   isLocalFile,
   busy,
@@ -267,7 +269,6 @@ export function Grid({
   const selection = rectFromCoords(anchor, focus);
   const selectedRange = formatRect(selection);
   const isMultiCell = rectRows(selection) > 1 || rectCols(selection) > 1;
-  const bounds = visibleGridBounds(snapshot, grid, changes);
   const selectedOverlay = cellOverlayAt(snapshot, grid, changes, anchor.row, anchor.col);
   const selectedRaw = rawValueForEditor(selectedOverlay.value);
 
@@ -302,21 +303,30 @@ export function Grid({
     }
   };
 
+  const nearestDrawn = ({ row, col }: CellCoord): CellCoord => ({
+    row: clamp(row, bounds.startRow, bounds.endRow - 1),
+    col: clamp(col, bounds.startCol, bounds.endCol - 1),
+  });
+
+  const selectOnly = (coord: CellCoord) => {
+    setAnchor(coord);
+    setFocus(coord);
+    const address = formatCell(coord.row, coord.col);
+    lastEmittedCellRef.current = address;
+    onSelectCell(address);
+  };
+
   const moveSelection = (dRow: number, dCol: number, extend = false) => {
     const base = extend ? focus : anchor;
-    const nextRow = Math.max(bounds.startRow, Math.min(bounds.endRow - 1, base.row + dRow));
-    const nextCol = Math.max(bounds.startCol, Math.min(bounds.endCol - 1, base.col + dCol));
-    const nextCoord = { row: nextRow, col: nextCol };
-    if (extend) {
-      setFocus(nextCoord);
-    } else {
-      setAnchor(nextCoord);
-      setFocus(nextCoord);
-      const nextAddr = formatCell(nextRow, nextCol);
-      lastEmittedCellRef.current = nextAddr;
-      onSelectCell(nextAddr);
-    }
+    const next = nearestDrawn({ row: base.row + dRow, col: base.col + dCol });
+    if (extend) setFocus(next);
+    else selectOnly(next);
   };
+
+  // The buttons above the grid work on the selected cells, so those must be ones the user can see.
+  useEffect(() => {
+    if (!isDrawn(bounds, formatCell(anchor.row, anchor.col))) selectOnly(nearestDrawn(anchor));
+  }, [bounds]);
 
   const handleCellKeyDown = (e: KeyboardEvent<HTMLTableCellElement>, addr: string) => {
     if (editingCell === addr) return;
@@ -360,24 +370,26 @@ export function Grid({
     }
   };
 
+  const drawnBase = useMemo(() => drawnBaseArea(snapshot, grid, bounds), [snapshot, grid, bounds]);
+
   const visibleDisplayRows = useMemo(
     () =>
       grid.displayRows.filter((dr) => {
         if (dr.virtualRow !== null) return dr.virtualRow >= bounds.startRow && dr.virtualRow < bounds.endRow;
-        if (dr.origin.kind === "base") return dr.origin.baseRow >= bounds.startRow && dr.origin.baseRow < bounds.endRow;
+        if (dr.origin.kind === "base") return dr.origin.baseRow >= drawnBase.startRow && dr.origin.baseRow < drawnBase.endRow;
         return false;
       }),
-    [grid.displayRows, bounds.startRow, bounds.endRow],
+    [grid.displayRows, bounds, drawnBase],
   );
 
   const visibleDisplayCols = useMemo(
     () =>
       grid.displayCols.filter((dc) => {
         if (dc.virtualCol !== null) return dc.virtualCol >= bounds.startCol && dc.virtualCol < bounds.endCol;
-        if (dc.origin.kind === "base") return dc.origin.baseCol >= bounds.startCol && dc.origin.baseCol < bounds.endCol;
+        if (dc.origin.kind === "base") return dc.origin.baseCol >= drawnBase.startCol && dc.origin.baseCol < drawnBase.endCol;
         return false;
       }),
-    [grid.displayCols, bounds.startCol, bounds.endCol],
+    [grid.displayCols, bounds, drawnBase],
   );
 
   // Frozen rows/cols only apply when the window starts at row 0 / col 0 and no pending row/col op interferes.

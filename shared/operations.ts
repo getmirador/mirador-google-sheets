@@ -6,9 +6,9 @@ import {
   indexToCol,
   parseA1Range,
   parseCell,
-  rectAround,
   rectCells,
   rectCols,
+  rectContains,
   rectRows,
   shiftRectCols,
   shiftRectRows,
@@ -473,10 +473,12 @@ function dropChangeWithReanchor(doc: GoogleSheet, id: string): GoogleSheet {
 
 /**
  * Merges a freshly pulled sub-range into an existing snapshot of the same tab so narrowing the agent's window
- * (e.g. Z2:Z14) refreshes those cells without wiping the rest of the sheet from the user's grid.
+ * (e.g. Z2:Z14) refreshes those cells without wiping the rest of the sheet from the user's grid. Every cell within a
+ * snapshot's range was read, so one that reaches outside takes the old one's place: joined, they would pass the cells
+ * between them for empty ones.
  */
 function mergeTabSnapshot(prev: Snapshot | null, incoming: Snapshot): Snapshot {
-  if (!prev || prev.tab !== incoming.tab || prev.sheetId !== incoming.sheetId) return incoming;
+  if (!prev || prev.tab !== incoming.tab || prev.sheetId !== incoming.sheetId || !rectContains(prev.range, incoming.range)) return incoming;
   const r = incoming.range;
   const cells: Snapshot["cells"] = {};
   for (const [addr, cell] of Object.entries(prev.cells)) {
@@ -491,7 +493,7 @@ function mergeTabSnapshot(prev: Snapshot | null, incoming: Snapshot): Snapshot {
 
   return {
     ...incoming,
-    range: rectAround(prev.range, incoming.range),
+    range: prev.range,
     cells,
     merges: incoming.merges ?? prev.merges,
     frozenRows: incoming.frozenRows ?? prev.frozenRows,
@@ -593,7 +595,7 @@ export function applyOperation(
       const merged = mergeTabSnapshot(document.snapshot, snapshot);
       const next: GoogleSheet = {
         ...document,
-        window: { tab: snapshot.tab, range: formatRect(snapshot.range) },
+        window: { tab: snapshot.tab, range: formatRect(typeof op.window === "string" ? parseA1Range(op.window) : snapshot.range) },
         snapshot: merged,
       };
       return { document: next, inverse, summary: `Read “${snapshot.title}” (${snapshot.tab})` };

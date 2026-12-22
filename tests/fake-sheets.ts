@@ -18,7 +18,7 @@ export interface FakeSheets {
 }
 
 /** The cells of a sheet that lie in the asked range, as the real API answers. */
-function cropped(sheet: GoogleSheetData, range: GridRect): GoogleSheetData {
+export function cropped(sheet: GoogleSheetData, range: GridRect): GoogleSheetData {
   return {
     ...sheet,
     data: (sheet.data ?? []).map((grid) => ({

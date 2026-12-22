@@ -1,11 +1,28 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { AppDocumentState } from "../mirador/api.ts";
-import { formatCell, formatRect, indexToCol, parseA1Range, rectCells } from "../shared/a1.ts";
+import { formatCell, formatRect, indexToCol, parseA1Range, parseCell, rectCells } from "../shared/a1.ts";
 import { DEFAULT_RANGE, formatCellValue, parseUserInput, type Change, type GoogleSheet, type TabMeta } from "../shared/document.ts";
-import { cellOverlayAt, changeTouchedAddresses, projectGrid } from "../shared/grid.ts";
+import { cellOverlayAt, changeTouchedAddresses, isDrawn, projectGrid, visibleGridBounds } from "../shared/grid.ts";
 import { SIGN_IN } from "../shared/sign-in.ts";
 import { Grid } from "./Grid.tsx";
 import { Sidebar } from "./Sidebar.tsx";
+
+const ROWS_LOADED_ABOVE = 100;
+const ROWS_LOADED_FROM = 400;
+
+/** The start of the tab when the cell is in it, else the rows around the cell. */
+function rangeWithCell(tabs: TabMeta[], tabTitle: string, cell: string): string {
+  const whole = parseA1Range(wholeRangeForTab(tabs, tabTitle));
+  const { row, col } = parseCell(cell);
+  if (row < whole.endRow && col < whole.endCol) return formatRect(whole);
+  const rowCount = tabs.find(({ title }) => title === tabTitle)?.rowCount ?? row + ROWS_LOADED_FROM;
+  return formatRect({
+    startRow: Math.max(0, row - ROWS_LOADED_ABOVE),
+    endRow: Math.max(row + 1, Math.min(rowCount, row + ROWS_LOADED_FROM)),
+    startCol: 0,
+    endCol: Math.max(whole.endCol, col + 1),
+  });
+}
 
 function wholeRangeForTab(tabs: TabMeta[], tabTitle: string | null): string {
   const meta = tabTitle ? tabs.find((t) => t.title === tabTitle) : tabs[0];
@@ -83,6 +100,8 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
 
   const grid = useMemo(() => (doc.snapshot ? projectGrid(doc.snapshot, doc.changes) : null), [doc.snapshot, doc.changes]);
 
+  const bounds = useMemo(() => (doc.snapshot && grid ? visibleGridBounds(doc.snapshot, grid, doc.changes) : null), [doc.snapshot, grid, doc.changes]);
+
   const highlightedCells = useMemo(() => {
     if (!activeChangeId) return new Set<string>();
     const found = doc.changes.find((c) => c.id === activeChangeId);
@@ -100,16 +119,10 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
       const idx = doc.changes.findIndex((c) => c.id === activeChangeId);
       if (e.key === "j" || e.key === "J") {
         e.preventDefault();
-        const next = doc.changes[(idx + 1) % doc.changes.length]!;
-        setActiveChangeId(next.id);
-        const cells = changeTouchedAddresses(next, doc);
-        if (cells[0]) requestScroll(cells[0], next.id);
+        focusChange(doc.changes[(idx + 1) % doc.changes.length]!);
       } else if (e.key === "k" || e.key === "K") {
         e.preventDefault();
-        const prev = doc.changes[(idx <= 0 ? doc.changes.length : idx) - 1]!;
-        setActiveChangeId(prev.id);
-        const cells = changeTouchedAddresses(prev, doc);
-        if (cells[0]) requestScroll(cells[0], prev.id);
+        focusChange(doc.changes[(idx <= 0 ? doc.changes.length : idx) - 1]!);
       } else if ((e.key === "a" || e.key === "A") && idx !== -1 && !busy) {
         e.preventDefault();
         const cur = doc.changes[idx]!;
@@ -150,12 +163,25 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
     window.mirador.apply({ op: "window", tab, range: normRange });
   };
 
+  const loadRange = (tab: string | null, range: string, forceFresh = false) => {
+    const switching = Boolean(tab && doc.snapshot && tab !== doc.snapshot.tab);
+    setRangeInput(range);
+    applyWindowAndPull(tab, range, switching && !forceFresh ? "switch-tab" : "pull");
+  };
+
   const loadWholeSheet = (tabName?: string | null, forceFresh = false) => {
     const targetTab = tabName ?? doc.snapshot?.tab ?? doc.window.tab;
-    const fullRange = wholeRangeForTab(doc.snapshot?.tabs ?? [], targetTab);
-    const switching = Boolean(tabName && doc.snapshot && tabName !== doc.snapshot.tab);
-    setRangeInput(fullRange);
-    applyWindowAndPull(targetTab, fullRange, switching && !forceFresh ? "switch-tab" : "pull");
+    loadRange(targetTab, wholeRangeForTab(doc.snapshot?.tabs ?? [], targetTab), forceFresh);
+  };
+
+  /** Scrolls to a cell, first loading what is around it when it is on another tab or further than the grid is drawn. */
+  const goToCell = (tab: string, cell: string, changeId?: string | null) => {
+    if (doc.snapshot?.tab === tab && bounds && isDrawn(bounds, cell)) {
+      requestScroll(cell, changeId);
+    } else {
+      pendingTabScrollRef.current = { tab, cell, changeId };
+      loadRange(tab, rangeWithCell(doc.snapshot?.tabs ?? [], tab, cell));
+    }
   };
 
   const loadedIsPartial = Boolean(
@@ -180,12 +206,7 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
       targetCell = formatCell(r.startRow, r.startCol);
     }
     if (!targetCell) return;
-    if (doc.snapshot && c.tab !== doc.snapshot.tab) {
-      pendingTabScrollRef.current = { tab: c.tab, cell: targetCell, changeId: c.id };
-      loadWholeSheet(c.tab);
-    } else {
-      requestScroll(targetCell, c.id);
-    }
+    goToCell(c.tab, targetCell, c.id);
   };
 
   const taskNeedsSignIn =
@@ -345,7 +366,7 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
         </div>
       )}
 
-      {!doc.snapshot || !grid ? (
+      {!doc.snapshot || !grid || !bounds ? (
         <main className="empty-state">
           <div className="empty-card">
             {isLocalFile ? (
@@ -410,6 +431,7 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
           <Grid
             snapshot={doc.snapshot}
             grid={grid}
+            bounds={bounds}
             changes={doc.changes}
             isLocalFile={isLocalFile}
             busy={busy}
@@ -486,7 +508,7 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
             sheetOpen={sheetOpen}
             onToggleSheet={setSheetOpen}
             onSelectChange={focusChange}
-            onJumpCell={(cell) => requestScroll(cell)}
+            onJumpCell={(cell) => goToCell(doc.snapshot!.tab, cell)}
             onApprove={(id, approved) => window.mirador.apply({ op: "approve", id, approved })}
             onApproveAll={() => window.mirador.apply({ op: "approveAll", approved: true })}
             onDrop={(id) => window.mirador.apply({ op: "drop", id })}

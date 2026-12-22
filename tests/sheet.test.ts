@@ -3,7 +3,7 @@ import type { AppAuthor } from "../mirador/api.ts";
 import { snapshotOf, type GoogleSpreadsheetResponse } from "../shared/convert.ts";
 import { newDocument, parseUserInput, type GoogleSheet, type Snapshot } from "../shared/document.ts";
 import { describeDocument } from "../shared/describe.ts";
-import { cellOverlayAt, changeTouchedAddresses, projectGrid, visibleGridBounds } from "../shared/grid.ts";
+import { cellOverlayAt, changeTouchedAddresses, drawnBaseArea, isDrawn, projectGrid, visibleGridBounds } from "../shared/grid.ts";
 import { applyOperation, parseDocument } from "../shared/operations.ts";
 import { planPush, planUndoSend } from "../shared/push.ts";
 
@@ -478,6 +478,25 @@ describe("Google Sheets document & operations", () => {
     expect(bounds.startCol).toBe(0);
     expect(bounds.endRow).toBeGreaterThanOrEqual(132);
     expect(bounds.endCol).toBeGreaterThanOrEqual(26);
+  });
+
+  test("the grid draws what was read and the edits near it, not the thousands of rows up to a far one", () => {
+    const drawnOf = (doc: GoogleSheet) => {
+      const grid = projectGrid(doc.snapshot!, doc.changes);
+      const bounds = visibleGridBounds(doc.snapshot!, grid, doc.changes);
+      return { bounds, base: drawnBaseArea(doc.snapshot!, grid, bounds) };
+    };
+    const edited = applyOperation(pulledDoc(), { op: "set", cell: "A100000", value: "Far edit" }, agent).document;
+    expect(drawnOf(edited).bounds).toMatchObject({ startRow: 0, endRow: 600 });
+    expect(isDrawn(drawnOf(edited).bounds, "A100000")).toBe(false);
+
+    const far = snapshotOf(sampleGoogleResponse(), null, "A5001:Z5100", "ana@example.com", 2000);
+    const read = applyOperation(pulledDoc(), { op: "pulled", snapshot: { ...far, cells: { A5001: { input: { kind: "string", value: "x" }, formatted: "x" } } } }, agent).document;
+    expect(drawnOf(read).bounds.startRow).toBe(5000);
+    const rowsAbove = applyOperation(read, { op: "deleteRows", startRow: 2, count: 10 }, agent).document;
+    expect(drawnOf(rowsAbove).bounds.startRow, "the first loaded row moves up with the deletion above it").toBe(4990);
+    const firstLoaded = applyOperation(read, { op: "deleteRows", startRow: 5001, count: 1 }, agent).document;
+    expect(drawnOf(firstLoaded).base.startRow, "a deleted first row is drawn crossed out").toBe(5000);
   });
 
   test("strips imported Excel threaded-comment boilerplate and tc={guid} author ids", () => {

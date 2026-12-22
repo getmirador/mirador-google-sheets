@@ -5,7 +5,8 @@ import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { expect, test, type FrameLocator, type Page } from "@playwright/test";
 import type { GoogleSpreadsheetResponse } from "../shared/convert.ts";
-import { fakeGcloud } from "../tests/fake-sheets.ts";
+import { parseA1Range } from "../shared/a1.ts";
+import { cropped, fakeGcloud } from "../tests/fake-sheets.ts";
 
 const miradorDir = process.env.MIRADOR_DIR ?? join(import.meta.dirname, "..", "..", "visualized-claude-sessions");
 const pluginDir = process.env.GOOGLE_SHEETS_PLUGIN_DIR ?? join(import.meta.dirname, "..");
@@ -107,11 +108,12 @@ function startGoogle(): Promise<string> {
         google.gets++;
         const parsed = new globalThis.URL(request.url ?? "/", "http://127.0.0.1");
         const ranges = parsed.searchParams.get("ranges");
-        if (ranges && ranges.includes("!") && google.spreadsheet.sheets) {
-          const rawTab = ranges.split("!")[0]!.replace(/^'|'$/g, "").replace(/''/g, "'");
-          const match = google.spreadsheet.sheets.find((s) => s.properties.title === rawTab);
+        if (ranges && google.spreadsheet.sheets) {
+          const [range, quotedTab] = ranges.split("!").reverse();
+          const rawTab = quotedTab?.replace(/^'|'$/g, "").replace(/''/g, "'");
+          const match = google.spreadsheet.sheets.find((s) => rawTab === undefined || s.properties.title === rawTab);
           if (match) {
-            response.end(JSON.stringify({ ...google.spreadsheet, sheets: [match] }));
+            response.end(JSON.stringify({ ...google.spreadsheet, sheets: [cropped(match, parseA1Range(range!))] }));
             return;
           }
         }
@@ -587,7 +589,10 @@ test("clicking a change in To send scrolls it into view, skips fake (cleared) on
   await expect(frame.locator('[data-cell="Z3"] ins.diff-new')).toContainText("VERY SIMILAR");
 
   // Clicking c1 (Set M60) scrolls .table-wrap down and right so M60 is visible and highlighted!
+  const thumbAt = async () => (await frame.locator(".h-thumb").boundingBox())!.x;
+  const thumbAtTheStart = await thumbAt();
   await frame.locator('[data-change-id="c1"]').click();
+  await expect.poll(thumbAt, { message: "the scrollbar follows the grid" }).toBeGreaterThan(thumbAtTheStart + 50);
   const scrollPos = await frame.locator(".table-wrap").evaluate((el) => ({ top: el.scrollTop, left: el.scrollLeft }));
   expect(scrollPos.top).toBeGreaterThan(200);
   expect(scrollPos.left).toBeGreaterThan(200);
@@ -678,4 +683,42 @@ test("switching tabs via bottom tab bar or cross-tab change card loads the targe
   expect(batchJson).toContain('"sheetId":42');
   expect(batchJson).toContain('"sheetId":99');
   expect(batchJson).toContain('"stringValue":"Green"');
+});
+
+test("the agent reads a range far down a big sheet, the grid draws only that, and clicking a change loads the rows around it", async ({ page }) => {
+  const budget = google.spreadsheet.sheets![0]!;
+  budget.properties.gridProperties = { rowCount: 200_000, columnCount: 26 };
+  const rows = budget.data![0]!.rowData!;
+  while (rows.length < 5000) rows.push({ values: [] });
+  rows.push({ values: [{ userEnteredValue: { stringValue: "far down" }, formattedValue: "far down" }] });
+
+  const conv = await startWithTheAgent(page);
+  await tool(conv, "app_open", { app: "google-sheets", file: "far-range.gsheet" });
+  await tool(conv, "apply", { op: { op: "link", url: URL } });
+  await tool(conv, "app_run", { task: "pull" });
+  await tool(conv, "apply", { op: { op: "set", cell: "B2", value: 99 } });
+  const unread = await tool(conv, "app_state", { part: "A5001:B5001" });
+  expect(unread).toContain("(nothing read here)");
+  expect(await tool(conv, "app_state", { part: "A2:B2" })).toContain('Row 2: A2: "Apples" | B2: 99 (99)');
+
+  await tool(conv, "apply", { op: { op: "window", range: "A5000:Z5100" } });
+  await tool(conv, "app_run", { task: "pull" });
+  expect(await tool(conv, "app_state", { part: "A5001:B5001" })).toContain('A5001: "far down"');
+  await tool(conv, "apply", { op: { op: "set", cell: "A5001", value: "changed far down" } });
+
+  const frame = view(page);
+  await expect(frame.locator('[data-cell="A5001"] ins.diff-new')).toHaveText("changed far down");
+  await expect(frame.getByText("Only A5000:Z5100 was loaded from Google Sheets.")).toBeVisible();
+  await expect(frame.locator('[data-cell="A2"]')).toHaveCount(0);
+  expect(await frame.locator("tr[data-row]").count()).toBeLessThan(200);
+
+  await frame.locator('[data-change-id="c1"]').click();
+  await expect(frame.locator('[data-cell="B2"]')).toHaveClass(/highlighted/);
+  await expect(frame.locator('[data-cell="B2"] del.diff-old')).toHaveText("10.5");
+  await expect(frame.getByLabel("Window range")).toHaveValue("A1:Z500");
+
+  await frame.locator('[data-change-id="c2"]').click();
+  await expect(frame.locator('[data-cell="A5001"]')).toHaveClass(/highlighted/);
+  await expect(frame.locator('[data-cell="A5001"]')).toBeInViewport();
+  await expect(frame.getByLabel("Window range")).toHaveValue("A4901:Z5400");
 });

@@ -1,9 +1,9 @@
 import { statSync } from "node:fs";
 import type { AppTask, AppTaskContext } from "../mirador/api.ts";
-import { formatQualifiedRange, formatRect, indexToCol, parseA1Range, rectContains } from "../shared/a1.ts";
+import { cellCount, formatQualifiedRange, formatRect, indexToCol, parseA1Range, rectAround, rectContains, type GridRect } from "../shared/a1.ts";
 import { snapshotOf, type GoogleSpreadsheetResponse } from "../shared/convert.ts";
 import { DEFAULT_RANGE, type GoogleSheet, type LastSend, type Snapshot, type TabMeta } from "../shared/document.ts";
-import { planPush, planUndoSend, unreadTargets } from "../shared/push.ts";
+import { planPush, planUndoSend, unreadTargets, unreadUndoTargets } from "../shared/push.ts";
 import { SIGN_IN } from "../shared/sign-in.ts";
 import {
   batchUpdate,
@@ -133,21 +133,46 @@ async function read(
   );
 }
 
+/** Up to this many cells, a range that is asked for is read together with what is loaded, so the user's grid keeps that. */
+const READ_TOGETHER_CELLS = 40_000;
+
+function rangeKeepingLoaded({ window, snapshot }: GoogleSheet): string {
+  const asked = parseA1Range(window.range);
+  if (!snapshot || window.tab !== snapshot.tab || rectContains(snapshot.range, asked)) return window.range;
+  const together = rectAround(snapshot.range, asked);
+  return cellCount(together) <= READ_TOGETHER_CELLS ? formatRect(together) : window.range;
+}
+
+/** A tab's loaded range, or the start of the tab when another one is open. */
+const loadedRangeOf = ({ snapshot }: GoogleSheet, tab: string): string =>
+  snapshot?.tab === tab ? formatRect(snapshot.range) : wholeRangeForTab(snapshot?.tabs ?? [], tab);
+
+/**
+ * What was read, with cells outside its range that a check needs. Only the check sees those: kept in the document, they
+ * would pass for read when the user tries again.
+ */
+async function withCellsOf(ranges: GridRect[], fresh: Snapshot, readRange: (range: string) => Promise<Snapshot>): Promise<Snapshot> {
+  const cells = { ...fresh.cells };
+  for (const range of ranges) Object.assign(cells, (await readRange(formatRect(range))).cells);
+  return { ...fresh, cells };
+}
+
 export const pull: AppTask<GoogleSheet> = {
   title: "Read the sheet from Google Sheets or local .xlsx",
   async run({ document, file, apply, progress, signal }: AppTaskContext<GoogleSheet>) {
     progress(null, document.localFile ? `Reading ${document.localFile}` : "Reading the sheet");
+    const range = rangeKeepingLoaded(document);
     let snapshot: Snapshot;
     if (document.localFile) {
       const abs = file(document.localFile);
       clearTabsWithPrefix(localTabPrefix(abs));
-      snapshot = await readXlsxSnapshot(abs, document.window, Date.now());
+      snapshot = await readXlsxSnapshot(abs, { tab: document.window.tab, range }, Date.now());
       tabSnapshotCache.set(localTabKey(abs, snapshot.tab), { snapshot, mtimeMs: fileMtimeMs(abs) });
     } else {
       if (document.spreadsheetId) clearTabsWithPrefix(googleTabPrefix(document.spreadsheetId));
-      snapshot = (await read(document, signal, undefined, undefined, false)).snapshot;
+      snapshot = (await read(document, signal, undefined, range, false)).snapshot;
     }
-    await apply({ op: "pulled", snapshot });
+    await apply({ op: "pulled", snapshot, window: document.window.range });
     const count = Object.keys(snapshot.cells).length;
     const commentCount = (snapshot.comments ?? []).filter((c) => c.status === "OPEN").length;
     const commentPart = commentCount > 0 ? `, ${commentCount} open comment${commentCount === 1 ? "" : "s"}` : "";
@@ -237,7 +262,6 @@ export const push: AppTask<GoogleSheet> = {
     for (let i = 0; i < approvedTabs.length; i++) {
       const tabName = approvedTabs[i]!;
       const isCurrentTab = tabName === activeTab;
-      const tabRange = isCurrentTab ? formatRect(document.snapshot.range) : wholeRangeForTab(document.snapshot.tabs, tabName);
       const readRange = async (range: string, keepForTab = true): Promise<Snapshot> => {
         if (document.localFile) return readXlsxSnapshot(file(document.localFile), { tab: tabName, range }, Date.now(), tabName);
         const res = await read(document, signal, tabName, range, true, keepForTab);
@@ -246,13 +270,9 @@ export const push: AppTask<GoogleSheet> = {
       };
       const documentOn = (snapshot: Snapshot) => (isCurrentTab ? document : { ...document, snapshot });
 
-      const fresh = await readRange(tabRange);
+      const fresh = await readRange(loadedRangeOf(document, tabName));
       if (isCurrentTab) activeFresh = fresh;
-      // Only the conflict check sees what lies outside the document's range: kept in it, a retry would take it for read.
-      const checked = { ...fresh, cells: { ...fresh.cells } };
-      for (const unread of unreadTargets(documentOn(fresh), fresh)) {
-        Object.assign(checked.cells, (await readRange(formatRect(unread), false)).cells);
-      }
+      const checked = await withCellsOf(unreadTargets(documentOn(fresh), fresh), fresh, (range) => readRange(range, false));
 
       const plan = planPush(documentOn(fresh), checked);
       allSent.push(...plan.sent);
@@ -276,7 +296,7 @@ export const push: AppTask<GoogleSheet> = {
           tabSnapshotCache.delete(localTabKey(abs, item.tab));
         }
         progress(null, `Reading updated ${document.localFile}`);
-        latest = await readXlsxSnapshot(abs, document.window, Date.now(), activeTab);
+        latest = await readXlsxSnapshot(abs, { tab: activeTab, range: formatRect(document.snapshot.range) }, Date.now());
         tabSnapshotCache.set(localTabKey(abs, latest.tab), { snapshot: latest, mtimeMs: fileMtimeMs(abs) });
       } else {
         await batchUpdate(token!, document.spreadsheetId!, allRequests, signal);
@@ -319,16 +339,17 @@ export const undoSend: AppTask<GoogleSheet> = {
     }
 
     progress(null, "Checking whether those cells changed since the send");
-    let fresh: Snapshot;
+    const tab = lastSend.tab;
+    const loadedRange = loadedRangeOf(document, tab);
     let token: string | null = null;
-    if (document.localFile) {
-      fresh = await readXlsxSnapshot(file(document.localFile), document.window, Date.now(), lastSend.tab);
-    } else {
-      const res = await read(document, signal, lastSend.tab, undefined, true);
-      fresh = res.snapshot;
+    const readRange = async (range: string, keepForTab = true): Promise<Snapshot> => {
+      if (document.localFile) return readXlsxSnapshot(file(document.localFile), { tab, range }, Date.now());
+      const res = await read(document, signal, tab, range, true, keepForTab);
       token = res.token;
-    }
-    const plan = planUndoSend(lastSend, fresh);
+      return res.snapshot;
+    };
+    const fresh = await readRange(loadedRange);
+    const plan = planUndoSend(lastSend, await withCellsOf(unreadUndoTargets(lastSend, fresh), fresh, (range) => readRange(range, false)));
 
     if (plan.requests.length === 0) {
       throw new Error(`Couldn't undo the last send because those cells changed in ${dest}: ${plan.skipped.join("; ")}.`);
@@ -341,14 +362,14 @@ export const undoSend: AppTask<GoogleSheet> = {
       await applyBatchToXlsx(abs, lastSend.tab, plan.requests);
       tabSnapshotCache.delete(localTabKey(abs, lastSend.tab));
       progress(null, `Reading restored ${document.localFile}`);
-      latest = await readXlsxSnapshot(abs, document.window, Date.now(), lastSend.tab);
+      latest = await readRange(loadedRange);
       tabSnapshotCache.set(localTabKey(abs, latest.tab), { snapshot: latest, mtimeMs: fileMtimeMs(abs) });
     } else {
       await batchUpdate(token!, document.spreadsheetId!, plan.requests, signal);
       tabSnapshotCache.delete(googleTabKey(document.spreadsheetId!, lastSend.tab));
       progress(null, "Reading the restored sheet");
       try {
-        ({ snapshot: latest } = await read(document, signal, lastSend.tab, undefined, true));
+        latest = await readRange(loadedRange);
       } catch {
         // Undo batchUpdate succeeded even if the follow-up read failed.
       }

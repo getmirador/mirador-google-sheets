@@ -1,4 +1,4 @@
-import { formatCell, indexToCol, parseA1Range, parseCell, rectCells, type GridRect } from "./a1.ts";
+import { formatCell, indexToCol, parseA1Range, parseCell, rectCells, rectContains, type GridRect } from "./a1.ts";
 import {
   EMPTY_VALUE,
   cellValuesEqual,
@@ -333,6 +333,9 @@ export function projectGrid(snapshot: Snapshot, changes: Change[]): ProjectedGri
   };
 }
 
+const baseRowsOf = (grid: ProjectedGrid) => grid.activeRows.map((row) => (row.kind === "base" ? row.baseRow : null));
+const baseColsOf = (grid: ProjectedGrid) => grid.activeCols.map((col) => (col.kind === "base" ? col.baseCol : null));
+
 /** The base rows or columns under the active ones of a span, or null when all of them are inserted. */
 function baseSpanOf(bases: Array<number | null>, start: number, end: number): { start: number; end: number } | null {
   const lastActive = bases.length - 1;
@@ -344,8 +347,8 @@ function baseSpanOf(bases: Array<number | null>, start: number, end: number): { 
 
 /** The cells of the sheet as it was read that lie under an area of the grid, or null when they are all newly inserted. */
 export function baseAreaOf(grid: ProjectedGrid, area: GridRect): GridRect | null {
-  const rows = baseSpanOf(grid.activeRows.map((row) => (row.kind === "base" ? row.baseRow : null)), area.startRow, area.endRow);
-  const cols = baseSpanOf(grid.activeCols.map((col) => (col.kind === "base" ? col.baseCol : null)), area.startCol, area.endCol);
+  const rows = baseSpanOf(baseRowsOf(grid), area.startRow, area.endRow);
+  const cols = baseSpanOf(baseColsOf(grid), area.startCol, area.endCol);
   return rows && cols ? { startRow: rows.start, endRow: rows.end, startCol: cols.start, endCol: cols.end } : null;
 }
 
@@ -496,7 +499,21 @@ export function changeTouchedAddresses(change: Change, sheet: GoogleSheet): stri
   }
 }
 
-/** Extracts the grid bounds for rendering, always anchored at A1 and covering all pulled cells and pending changes. */
+/** The grid is drawn this far around what was read: a range or an edit far down a big sheet would draw every row above it. */
+const ROWS_DRAWN_AROUND = 500;
+const COLS_DRAWN_AROUND = 60;
+
+/** The drawn part of the active rows or columns, from the first one when what was read starts near it. */
+function drawnSpan(bases: Array<number | null>, read: { start: number; end: number }, wantedEnd: number, around: number): { start: number; end: number } {
+  const firstRead = Math.max(0, bases.findIndex((base) => base !== null && base >= read.start));
+  const pastRead = bases.findLastIndex((base) => base !== null && base < read.end) + 1;
+  return {
+    start: firstRead > around ? firstRead : 0,
+    end: Math.min(wantedEnd, bases.length, Math.max(firstRead, pastRead) + around),
+  };
+}
+
+/** The bounds of what the grid draws: what was read and the pending changes near it, from A1 on when that is near too. */
 export function visibleGridBounds(snapshot: Snapshot, grid: ProjectedGrid, changes: Change[]): GridRect {
   let maxRow = Math.max(snapshot.range.endRow - 1, 0);
   let maxCol = Math.max(snapshot.range.endCol - 1, 0);
@@ -546,13 +563,22 @@ export function visibleGridBounds(snapshot: Snapshot, grid: ProjectedGrid, chang
     Math.max(maxCol + 1 + insertedCols, dataMaxCol + 4),
   );
 
+  const rows = drawnSpan(baseRowsOf(grid), { start: snapshot.range.startRow, end: snapshot.range.endRow }, endRow, ROWS_DRAWN_AROUND);
+  const cols = drawnSpan(baseColsOf(grid), { start: snapshot.range.startCol, end: snapshot.range.endCol }, endCol, COLS_DRAWN_AROUND);
+  return { startRow: rows.start, endRow: rows.end, startCol: cols.start, endCol: cols.end };
+}
+
+/** The base cells the drawn grid covers, those of rows and columns deleted at its start and among it too. */
+export function drawnBaseArea(snapshot: Snapshot, grid: ProjectedGrid, bounds: GridRect): GridRect {
+  const area = baseAreaOf(grid, bounds) ?? snapshot.range;
   return {
-    startRow: 0,
-    endRow: Math.min(endRow, grid.activeRows.length),
-    startCol: 0,
-    endCol: Math.min(endCol, grid.activeCols.length),
+    ...area,
+    startRow: bounds.startRow === 0 ? 0 : Math.min(area.startRow, snapshot.range.startRow),
+    startCol: bounds.startCol === 0 ? 0 : Math.min(area.startCol, snapshot.range.startCol),
   };
 }
+
+export const isDrawn = (bounds: GridRect, address: string): boolean => rectContains(bounds, parseA1Range(address));
 
 export function changeSummary(change: Change): string {
   switch (change.kind) {
