@@ -1,11 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import type { AppAuthor } from "../mirador/api.ts";
+import { formatRect, parseA1Range } from "../shared/a1.ts";
 import { snapshotOf, type GoogleSpreadsheetResponse } from "../shared/convert.ts";
 import { newDocument, parseUserInput, type GoogleSheet, type Snapshot } from "../shared/document.ts";
 import { describeDocument } from "../shared/describe.ts";
 import { cellOverlayAt, changeTouchedAddresses, drawnBaseArea, isDrawn, projectGrid, visibleGridBounds } from "../shared/grid.ts";
 import { applyOperation, parseDocument } from "../shared/operations.ts";
-import { planPush, planUndoSend } from "../shared/push.ts";
+import { planPush, planUndoSend, unreadUndoTargets } from "../shared/push.ts";
 
 const agent: AppAuthor = { kind: "agent", conversationId: "conv-1", turnSeq: 1 };
 const you: AppAuthor = { kind: "you" };
@@ -301,6 +302,35 @@ describe("Google Sheets document & operations", () => {
     expect(blocked.skipped[0]).toContain("inserted row 3 gained new content");
   });
 
+  test("undoing a send looks for a collaborator's text where its inserted rows and columns ended up", () => {
+    const sentWith = (...operations: Array<Record<string, unknown>>) => {
+      const changed = operations.reduce((doc, operation) => applyOperation(doc, operation, agent).document, pulledDoc());
+      return planPush(applyOperation(changed, { op: "approveAll" }, you).document, changed.snapshot!).lastSend!;
+    };
+    const sheetWithTextIn = (cell: string): Snapshot => ({ ...structuredClone(pulledDoc().snapshot!), cells: { [cell]: { input: { kind: "string", value: "Bob's" }, formatted: "Bob's" } } });
+
+    const twoRows = sentWith({ op: "insertRows", atRow: 10, count: 1 }, { op: "insertRows", atRow: 2, count: 1 });
+    expect(planUndoSend(twoRows, sheetWithTextIn("A11")).requests, "the row inserted at 10 is row 11 by now").toEqual([]);
+    expect(planUndoSend(twoRows, sheetWithTextIn("A2")).requests).toEqual([]);
+    expect(planUndoSend(twoRows, sheetWithTextIn("A10")).restoredRowOps, "row 10 was in the sheet before").toBe(2);
+
+    const deletedAbove = sentWith({ op: "insertRows", atRow: 10, count: 2 }, { op: "deleteRows", startRow: 2, count: 3 });
+    expect(planUndoSend(deletedAbove, sheetWithTextIn("A7")).requests).toEqual([]);
+    expect(planUndoSend(deletedAbove, sheetWithTextIn("A10")).restoredRowOps).toBe(2);
+
+    const twoCols = sentWith({ op: "insertCols", atCol: "E", count: 1 }, { op: "insertCols", atCol: "B", count: 1 });
+    expect(planUndoSend(twoCols, sheetWithTextIn("F5")).requests).toEqual([]);
+    expect(planUndoSend(twoCols, sheetWithTextIn("E5")).restoredColOps).toBe(2);
+  });
+
+  test("an undo reads the rows its send inserted where they ended up", () => {
+    const inserted = [{ op: "insertRows", atRow: 90, count: 1 }, { op: "insertRows", atRow: 2, count: 1 }].reduce((doc, operation) => applyOperation(doc, operation, agent).document, pulledDoc());
+    const lastSend = planPush(applyOperation(inserted, { op: "approveAll" }, you).document, inserted.snapshot!).lastSend!;
+    const read: Snapshot = { ...inserted.snapshot!, range: parseA1Range("A1:Z90"), cells: {} };
+    expect(unreadUndoTargets(lastSend, read).map(formatRect)).toEqual(["A91:Z91"]);
+    expect(unreadUndoTargets(lastSend, { ...read, range: parseA1Range("A1:Z91") })).toEqual([]);
+  });
+
   test("parses cell-pinned comments, re-anchors pending comments, and plans insertComment + addCommentReply", () => {
     const resp = sampleGoogleResponse();
     resp.sheets![0]!.commentAnchors = [
@@ -512,10 +542,17 @@ describe("Google Sheets document & operations", () => {
     const far = snapshotOf(sampleGoogleResponse(), null, "A5001:Z5100", "ana@example.com", 2000);
     const read = applyOperation(pulledDoc(), { op: "pulled", snapshot: { ...far, cells: { A5001: { input: { kind: "string", value: "x" }, formatted: "x" } } } }, agent).document;
     expect(drawnOf(read).bounds.startRow).toBe(5000);
+    const empty = applyOperation(pulledDoc(), { op: "pulled", snapshot: { ...far, cells: {}, range: parseA1Range("CV5001:DU5100") } }, agent).document;
+    expect(drawnOf(empty).bounds, "a range with nothing in it has cells to select and type in").toEqual({ startRow: 5000, endRow: 5016, startCol: 99, endCol: 107 });
     const rowsAbove = applyOperation(read, { op: "deleteRows", startRow: 2, count: 10 }, agent).document;
     expect(drawnOf(rowsAbove).bounds.startRow, "the first loaded row moves up with the deletion above it").toBe(4990);
     const firstLoaded = applyOperation(read, { op: "deleteRows", startRow: 5001, count: 1 }, agent).document;
     expect(drawnOf(firstLoaded).base.startRow, "a deleted first row is drawn crossed out").toBe(5000);
+
+    const lastFilled: Snapshot = { ...far, cells: { A5100: { input: { kind: "string", value: "x" }, formatted: "x" } } };
+    const pulled = applyOperation(pulledDoc(), { op: "pulled", snapshot: lastFilled }, agent).document;
+    const insertedAbove = applyOperation(pulled, { op: "insertRows", atRow: 2, count: 50 }, agent).document;
+    expect(isDrawn(drawnOf(insertedAbove).bounds, "A5150"), "the last filled row moved down with the rows inserted above it").toBe(true);
   });
 
   test("strips imported Excel threaded-comment boilerplate and tc={guid} author ids", () => {

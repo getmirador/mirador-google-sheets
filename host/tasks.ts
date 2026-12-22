@@ -1,8 +1,9 @@
 import { statSync } from "node:fs";
 import type { AppTask, AppTaskContext } from "../mirador/api.ts";
-import { cellCount, formatQualifiedRange, formatRect, indexToCol, parseA1Range, rectAround, rectContains, type GridRect } from "../shared/a1.ts";
+import { cellCount, formatQualifiedRange, formatRect, parseA1Range, rectAround, rectContains, type GridRect } from "../shared/a1.ts";
 import { snapshotOf, type GoogleSpreadsheetResponse } from "../shared/convert.ts";
-import { DEFAULT_RANGE, type GoogleSheet, type LastSend, type Snapshot, type TabMeta } from "../shared/document.ts";
+import type { GoogleSheet, LastSend, Snapshot } from "../shared/document.ts";
+import { wholeRangeForTab } from "../shared/ranges.ts";
 import { planPush, planUndoSend, unreadTargets, unreadUndoTargets } from "../shared/push.ts";
 import { SIGN_IN } from "../shared/sign-in.ts";
 import {
@@ -49,14 +50,6 @@ function fileMtimeMs(absPath: string): number | undefined {
   } catch {
     return undefined;
   }
-}
-
-function wholeRangeForTab(tabs: TabMeta[], tabTitle: string): string {
-  const meta = tabs.find((t) => t.title === tabTitle);
-  if (!meta) return DEFAULT_RANGE;
-  const cols = Math.max(1, Math.min(meta.columnCount, 52));
-  const rows = Math.max(1, Math.min(meta.rowCount, 500));
-  return `A1:${indexToCol(cols - 1)}${rows}`;
 }
 
 async function read(

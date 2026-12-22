@@ -326,6 +326,7 @@ export function Grid({
   // The buttons above the grid work on the selected cells, so those must be ones the user can see.
   useEffect(() => {
     if (!isDrawn(bounds, formatCell(anchor.row, anchor.col))) selectOnly(nearestDrawn(anchor));
+    else if (!isDrawn(bounds, formatCell(focus.row, focus.col))) setFocus(nearestDrawn(focus));
   }, [bounds]);
 
   const handleCellKeyDown = (e: KeyboardEvent<HTMLTableCellElement>, addr: string) => {

@@ -502,16 +502,20 @@ export function changeTouchedAddresses(change: Change, sheet: GoogleSheet): stri
 /** The grid is drawn this far around what was read: a range or an edit far down a big sheet would draw every row above it. */
 const ROWS_DRAWN_AROUND = 500;
 const COLS_DRAWN_AROUND = 60;
+const LEAST_ROWS_DRAWN = 16;
+const LEAST_COLS_DRAWN = 8;
 
 /** The drawn part of the active rows or columns, from the first one when what was read starts near it. */
-function drawnSpan(bases: Array<number | null>, read: { start: number; end: number }, wantedEnd: number, around: number): { start: number; end: number } {
+function drawnSpan(bases: Array<number | null>, read: { start: number; end: number }, wantedEnd: number, around: number, least: number): { start: number; end: number } {
   const firstRead = Math.max(0, bases.findIndex((base) => base !== null && base >= read.start));
   const pastRead = bases.findLastIndex((base) => base !== null && base < read.end) + 1;
-  return {
-    start: firstRead > around ? firstRead : 0,
-    end: Math.min(wantedEnd, bases.length, Math.max(firstRead, pastRead) + around),
-  };
+  const start = firstRead > around ? firstRead : 0;
+  const leastEnd = start === 0 ? 0 : start + least;
+  return { start, end: Math.min(Math.max(wantedEnd, leastEnd), bases.length, Math.max(firstRead, pastRead) + around) };
 }
+
+/** Where the last row or column up to a base one is now, with the pending inserts and deletes before it. */
+const lastActiveUpTo = (bases: Array<number | null>, base: number): number => Math.max(0, bases.findLastIndex((at) => at !== null && at <= base));
 
 /** The bounds of what the grid draws: what was read and the pending changes near it, from A1 on when that is near too. */
 export function visibleGridBounds(snapshot: Snapshot, grid: ProjectedGrid, changes: Change[]): GridRect {
@@ -525,6 +529,10 @@ export function visibleGridBounds(snapshot: Snapshot, grid: ProjectedGrid, chang
     dataMaxRow = Math.max(dataMaxRow, c.row);
     dataMaxCol = Math.max(dataMaxCol, c.col);
   }
+  const baseRows = baseRowsOf(grid);
+  const baseCols = baseColsOf(grid);
+  dataMaxRow = lastActiveUpTo(baseRows, dataMaxRow);
+  dataMaxCol = lastActiveUpTo(baseCols, dataMaxCol);
   for (const c of changes) {
     if (c.tab !== snapshot.tab) continue;
     if (c.kind === "set" || c.kind === "clear" || c.kind === "format") {
@@ -555,16 +563,16 @@ export function visibleGridBounds(snapshot: Snapshot, grid: ProjectedGrid, chang
 
   // Anchor at A1 (0, 0) so narrowing a window (e.g. Z2:Z14) never hides columns A..Y or pending edits elsewhere on the tab.
   const endRow = Math.min(
-    Math.max(dataMaxRow + 6, 16),
+    Math.max(dataMaxRow + 6, LEAST_ROWS_DRAWN),
     Math.max(maxRow + 1 + insertedRows, dataMaxRow + 6),
   );
   const endCol = Math.min(
-    Math.max(dataMaxCol + 4, 8),
+    Math.max(dataMaxCol + 4, LEAST_COLS_DRAWN),
     Math.max(maxCol + 1 + insertedCols, dataMaxCol + 4),
   );
 
-  const rows = drawnSpan(baseRowsOf(grid), { start: snapshot.range.startRow, end: snapshot.range.endRow }, endRow, ROWS_DRAWN_AROUND);
-  const cols = drawnSpan(baseColsOf(grid), { start: snapshot.range.startCol, end: snapshot.range.endCol }, endCol, COLS_DRAWN_AROUND);
+  const rows = drawnSpan(baseRows, { start: snapshot.range.startRow, end: snapshot.range.endRow }, endRow, ROWS_DRAWN_AROUND, LEAST_ROWS_DRAWN);
+  const cols = drawnSpan(baseCols, { start: snapshot.range.startCol, end: snapshot.range.endCol }, endCol, COLS_DRAWN_AROUND, LEAST_COLS_DRAWN);
   return { startRow: rows.start, endRow: rows.end, startCol: cols.start, endCol: cols.end };
 }
 

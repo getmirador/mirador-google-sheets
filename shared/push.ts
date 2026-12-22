@@ -199,15 +199,36 @@ export function unreadTargets(document: GoogleSheet, fresh: Snapshot): GridRect[
   return unreadOf(targets, fresh);
 }
 
+/** Where the rows or columns a send inserted ended up, ascending: each operation ran on what the ones before it left. */
+function insertedBySend(operations: Array<SentRowUndo | SentColUndo>): number[] {
+  return operations
+    .reduce<number[]>((inserted, { kind, startIndex, count }) => {
+      if (kind === "deleteRows" || kind === "deleteCols") {
+        return inserted.filter((index) => index < startIndex || index >= startIndex + count).map((index) => (index >= startIndex ? index - count : index));
+      }
+      const moved = inserted.map((index) => (index >= startIndex ? index + count : index));
+      return [...moved, ...Array.from({ length: count }, (_, offset) => startIndex + offset)];
+    }, [])
+    .sort((a, b) => a - b);
+}
+
+/** The runs of consecutive indexes among ascending ones, cut to a tab of `size` of them. */
+const runsWithin = (size: number, indexes: number[]): Span[] =>
+  indexes
+    .filter((index) => index < size)
+    .reduce<Span[]>((runs, index) => {
+      const last = runs.at(-1);
+      return last?.end === index ? runs.with(-1, { ...last, end: index + 1 }) : [...runs, { start: index, end: index + 1 }];
+    }, []);
+
 /** The ranges outside the one `fresh` was read from that undoing a send writes again or deletes. */
 export function unreadUndoTargets(lastSend: LastSend, fresh: Snapshot): GridRect[] {
   const { rowCount, colCount } = tabSizeOf(fresh);
-  const inserted = ({ startIndex, count }: SentRowUndo | SentColUndo, size: number) => spanWithin(size, [startIndex, startIndex + count - 1]);
   return unreadOf(
     [
       ...lastSend.cells.map(({ row, col }) => ({ rows: spanWithin(rowCount, [row]), cols: spanWithin(colCount, [col]) })),
-      ...lastSend.rowOps.filter(({ kind }) => kind === "insertRows").map((op) => ({ rows: inserted(op, rowCount), cols: { start: 0, end: colCount } })),
-      ...(lastSend.colOps ?? []).filter(({ kind }) => kind === "insertCols").map((op) => ({ rows: { start: 0, end: rowCount }, cols: inserted(op, colCount) })),
+      ...runsWithin(rowCount, insertedBySend(lastSend.rowOps)).map((rows) => ({ rows, cols: { start: 0, end: colCount } })),
+      ...runsWithin(colCount, insertedBySend(lastSend.colOps ?? [])).map((cols) => ({ rows: { start: 0, end: rowCount }, cols })),
     ].flatMap(rectOf),
     fresh,
   );
@@ -798,19 +819,9 @@ export function planUndoSend(lastSend: LastSend, fresh: Snapshot): UndoSendPlan 
   const skipped: string[] = [];
   const requests: unknown[] = [];
 
-  const insertedRowSet = new Set<number>();
-  for (const ro of lastSend.rowOps) {
-    if (ro.kind === "insertRows") {
-      for (let r = ro.startIndex; r < ro.startIndex + ro.count; r++) insertedRowSet.add(r);
-    }
-  }
   const colOps = lastSend.colOps ?? [];
-  const insertedColSet = new Set<number>();
-  for (const co of colOps) {
-    if (co.kind === "insertCols") {
-      for (let c = co.startIndex; c < co.startIndex + co.count; c++) insertedColSet.add(c);
-    }
-  }
+  const insertedRowSet = new Set(insertedBySend(lastSend.rowOps));
+  const insertedColSet = new Set(insertedBySend(colOps));
 
   const safeCells: SentCellUndo[] = [];
   const cellByKey = new Map<string, SentCellUndo>();

@@ -1,36 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { AppDocumentState } from "../mirador/api.ts";
-import { formatCell, formatRect, indexToCol, parseA1Range, parseCell, rectCells } from "../shared/a1.ts";
-import { DEFAULT_RANGE, formatCellValue, parseUserInput, type Change, type GoogleSheet, type TabMeta } from "../shared/document.ts";
+import { formatCell, formatRect, parseA1Range, parseCell, rectCells } from "../shared/a1.ts";
+import { DEFAULT_RANGE, formatCellValue, parseUserInput, type Change, type GoogleSheet } from "../shared/document.ts";
 import { cellOverlayAt, changeTouchedAddresses, isDrawn, projectGrid, visibleGridBounds } from "../shared/grid.ts";
+import { rangeWithCell, wholeRangeForTab } from "../shared/ranges.ts";
 import { SIGN_IN } from "../shared/sign-in.ts";
 import { Grid } from "./Grid.tsx";
 import { Sidebar } from "./Sidebar.tsx";
-
-const ROWS_LOADED_ABOVE = 100;
-const ROWS_LOADED_FROM = 400;
-
-/** The start of the tab when the cell is in it, else the rows around the cell. */
-function rangeWithCell(tabs: TabMeta[], tabTitle: string, cell: string): string {
-  const whole = parseA1Range(wholeRangeForTab(tabs, tabTitle));
-  const { row, col } = parseCell(cell);
-  if (row < whole.endRow && col < whole.endCol) return formatRect(whole);
-  const rowCount = tabs.find(({ title }) => title === tabTitle)?.rowCount ?? row + ROWS_LOADED_FROM;
-  return formatRect({
-    startRow: Math.max(0, row - ROWS_LOADED_ABOVE),
-    endRow: Math.max(row + 1, Math.min(rowCount, row + ROWS_LOADED_FROM)),
-    startCol: 0,
-    endCol: Math.max(whole.endCol, col + 1),
-  });
-}
-
-function wholeRangeForTab(tabs: TabMeta[], tabTitle: string | null): string {
-  const meta = tabTitle ? tabs.find((t) => t.title === tabTitle) : tabs[0];
-  if (!meta) return DEFAULT_RANGE;
-  const cols = Math.max(1, Math.min(meta.columnCount, 52));
-  const rows = Math.max(1, Math.min(meta.rowCount, 500));
-  return `A1:${indexToCol(cols - 1)}${rows}`;
-}
 
 export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
   const { document: doc, problem, task } = state;
@@ -180,7 +156,7 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
       requestScroll(cell, changeId);
     } else {
       pendingTabScrollRef.current = { tab, cell, changeId };
-      loadRange(tab, rangeWithCell(doc.snapshot?.tabs ?? [], tab, cell));
+      loadRange(tab, rangeWithCell(doc.snapshot?.tabs ?? [], tab, cell, doc.snapshot?.tab === tab ? grid : null));
     }
   };
 
