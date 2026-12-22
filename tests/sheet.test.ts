@@ -480,6 +480,25 @@ describe("Google Sheets document & operations", () => {
     expect(bounds.endCol).toBeGreaterThanOrEqual(26);
   });
 
+  test("the agent can't put an earlier, sent or undone state in place, nor drop the user's edits by linking another sheet", () => {
+    const doc = applyOperation(pulledDoc(), { op: "set", cell: "B2", value: 1 }, agent).document;
+    const approvedByAgent = { ...doc, changes: doc.changes.map((change) => ({ ...change, approved: true })) };
+    expect(() => applyOperation(doc, { op: "restore", document: approvedByAgent }, agent)).toThrow("Only the user can bring back an earlier state.");
+    expect(() => applyOperation(doc, { op: "pushed", snapshot: doc.snapshot, sent: ["c1"] }, agent)).toThrow("Only the user can send changes.");
+    expect(() => applyOperation(doc, { op: "undoneSend", snapshot: doc.snapshot }, agent)).toThrow("Only the user can undo a send.");
+    const { inverse } = applyOperation(doc, { op: "drop", id: "c1" }, agent);
+    expect(applyOperation(newDocument(), inverse, you).document).toEqual(doc);
+
+    const other = { op: "link", url: "https://docs.google.com/spreadsheets/d/1anotherSpreadsheetIdForMirador/edit" };
+    expect(applyOperation(doc, other, agent).document.changes).toEqual([]);
+    const withUsers = applyOperation(doc, { op: "set", cell: "B3", value: 2 }, you).document;
+    for (const link of [other, { op: "link", file: "budget.xlsx" }]) {
+      expect(() => applyOperation(withUsers, link, agent)).toThrow("Change c2 is the user's own edit; linking another sheet would drop it.");
+      expect(applyOperation(withUsers, link, you).document.changes).toEqual([]);
+    }
+    expect(applyOperation(withUsers, { op: "link", url: withUsers.url }, agent).document.changes).toHaveLength(2);
+  });
+
   test("the grid draws what was read and the edits near it, not the thousands of rows up to a far one", () => {
     const drawnOf = (doc: GoogleSheet) => {
       const grid = projectGrid(doc.snapshot!, doc.changes);

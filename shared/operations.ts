@@ -95,6 +95,18 @@ function requireUser(author: AppAuthor, action: string) {
   }
 }
 
+/** What only the user may set going puts whole documents in place, their approvals included. */
+function requireUsersTask(author: AppAuthor, action: string) {
+  if (author.kind !== "you") throw new Error(`Only the user can ${action}.`);
+}
+
+/** Linking another sheet lets go of the pending changes, which the agent may do with its own ones only. */
+function leavesChanges(doc: GoogleSheet, author: AppAuthor): Change[] {
+  const theUsers = doc.changes.find((change) => change.author === "you");
+  if (theUsers && author.kind !== "you") throw new Error(`Change ${theUsers.id} is the user's own edit; linking another sheet would drop it. Ask the user to send or drop it first.`);
+  return [];
+}
+
 function parseNumberFormatInput(raw: unknown): NumberFormat | null {
   if (raw === null) return null;
   if (typeof raw === "string") {
@@ -524,6 +536,7 @@ export function applyOperation(
 
   switch (op.op) {
     case "restore": {
+      requireUsersTask(author, "bring back an earlier state");
       const restored = op.document as GoogleSheet;
       if (!restored || typeof restored !== "object") throw new Error("Invalid restore snapshot.");
       return { document: structuredClone(restored), inverse, summary: "Restored previous sheet state" };
@@ -546,7 +559,7 @@ export function applyOperation(
           localFile,
           window: { tab: sameFile ? tab : op.tab === undefined ? null : tab, range },
           snapshot: sameFile ? document.snapshot : null,
-          changes: sameFile ? document.changes : [],
+          changes: sameFile ? document.changes : leavesChanges(document, author),
           lastSend: sameFile ? (document.lastSend ?? null) : null,
         };
         return { document: next, inverse, summary: `Linked local workbook ${localFile}` };
@@ -572,7 +585,7 @@ export function applyOperation(
         localFile: null,
         window: { tab: sameSheet ? tab : op.tab === undefined ? null : tab, range },
         snapshot: sameSheet ? document.snapshot : null,
-        changes: sameSheet ? document.changes : [],
+        changes: sameSheet ? document.changes : leavesChanges(document, author),
         lastSend: sameSheet ? (document.lastSend ?? null) : null,
       };
       return { document: next, inverse, summary: `Linked Google Sheet (${next.window.tab ?? "first tab"} · ${next.window.range})` };
@@ -602,6 +615,7 @@ export function applyOperation(
     }
 
     case "pushed": {
+      requireUsersTask(author, "send changes");
       const snapshot = op.snapshot as Snapshot;
       const sent = new Set(Array.isArray(op.sent) ? (op.sent as string[]) : []);
       const problems = (op.problems && typeof op.problems === "object" ? op.problems : {}) as Record<string, string>;
@@ -629,6 +643,7 @@ export function applyOperation(
     }
 
     case "undoneSend": {
+      requireUsersTask(author, "undo a send");
       const snapshot = op.snapshot as Snapshot;
       if (!snapshot || typeof snapshot !== "object" || typeof snapshot.tab !== "string") {
         throw new Error("undoneSend requires a valid snapshot.");
