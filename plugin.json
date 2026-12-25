@@ -4,7 +4,7 @@
   "icon": "icon.svg",
   "tagline": "The agent proposes edits, rows, formats and comments on a Google Sheet or .xlsx; you approve what goes in.",
   "description": "Edit a Google Sheet or local .xlsx workbook with the agent: it proposes values, formulas, notes, formatting, row or column inserts and deletes, and cell-pinned comments; you edit cells directly, approve each change, and Send writes them with conflict checks and undo.",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "api": 28,
   "screenshots": [
     {
