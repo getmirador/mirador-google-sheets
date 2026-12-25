@@ -42,7 +42,20 @@ import {
   type SetChange,
   type Snapshot,
 } from "./document.ts";
-import { baseCellAt, cellOverlayAt, changeSummary, changeTouchedAddresses, colOriginKey, projectGrid, rowOriginKey } from "./grid.ts";
+import {
+  baseCellAt,
+  cellOverlayAt,
+  changeSummary,
+  changeTouchedAddresses,
+  colOriginKey,
+  contentOfCols,
+  contentOfRows,
+  formatOf,
+  projectGrid,
+  rowOriginKey,
+} from "./grid.ts";
+import type { PushPlan } from "./push.ts";
+import { afterShift, type TabShift } from "./shift.ts";
 
 export function parseDocument(text: string): GoogleSheet {
   const trimmed = text.trim();
@@ -300,17 +313,6 @@ function reanchorAfterDeleteCols(changes: Change[], tab: string, startCol0: numb
   });
 }
 
-function collectColValues(snapshot: Snapshot, baseCol: number): Record<string, CellValue> {
-  const out: Record<string, CellValue> = {};
-  for (const [addr, cell] of Object.entries(snapshot.cells)) {
-    const p = parseCell(addr);
-    if (p.col === baseCol && cell.input.kind !== "empty") {
-      out[addr] = cell.input;
-    }
-  }
-  return out;
-}
-
 function parseColSpec(raw: unknown, fieldName: string): { col: string; index: number } {
   if (typeof raw === "number" && Number.isInteger(raw) && raw >= 1) {
     return { col: indexToCol(raw - 1), index: raw - 1 };
@@ -320,17 +322,6 @@ function parseColSpec(raw: unknown, fieldName: string): { col: string; index: nu
     return { col: upper, index: colToIndex(upper) };
   }
   throw new Error(`${fieldName} must be a column letter like "B" or a 1-based positive integer.`);
-}
-
-function collectRowValues(snapshot: Snapshot, baseRow: number): Record<string, CellValue> {
-  const out: Record<string, CellValue> = {};
-  for (const [addr, cell] of Object.entries(snapshot.cells)) {
-    const p = parseCell(addr);
-    if (p.row === baseRow && cell.input.kind !== "empty") {
-      out[addr] = cell.input;
-    }
-  }
-  return out;
 }
 
 /**
@@ -619,13 +610,15 @@ export function applyOperation(
       const snapshot = op.snapshot as Snapshot;
       const sent = new Set(Array.isArray(op.sent) ? (op.sent as string[]) : []);
       const problems = (op.problems && typeof op.problems === "object" ? op.problems : {}) as Record<string, string>;
+      const left = (op.left && typeof op.left === "object" ? op.left : {}) as PushPlan["left"];
+      const shifts = (Array.isArray(op.shifts) ? op.shifts : []) as TabShift[];
       const remaining = document.changes
         .filter((c) => !sent.has(c.id))
         .map((c) => {
           const problem = problems[c.id];
-          if (problem) return { ...c, approved: false, problem };
-          return c;
-        });
+          return { ...c, ...left[c.id], ...(problem && { approved: false, problem }) } as Change;
+        })
+        .map((c) => shifts.reduce(afterShift, c));
       const lastSend = op.lastSend !== undefined ? (op.lastSend as GoogleSheet["lastSend"]) : (document.lastSend ?? null);
       // If any sent change was a row/col insert or delete, don't keep stale coordinates from outside the pulled sub-range.
       const shiftedSheet = document.changes.some(
@@ -871,24 +864,11 @@ export function applyOperation(
           rowOrigin?.kind === "base" && colOrigin?.kind === "base"
             ? (baseCellAt(snapshot, rowOrigin.baseRow, colOrigin.baseCol)?.format ?? {})
             : {};
-        const snapFmt: CellFormat = {};
-        if (patch.bold !== undefined) {
-          snapFmt.bold = Boolean(baseFmt.bold);
-          if (Boolean(overlay.format.bold) !== patch.bold) anyDiff = true;
-        }
-        if (patch.italic !== undefined) {
-          snapFmt.italic = Boolean(baseFmt.italic);
-          if (Boolean(overlay.format.italic) !== patch.italic) anyDiff = true;
-        }
-        if (patch.numberFormat !== undefined) {
-          snapFmt.numberFormat = baseFmt.numberFormat ?? null;
-          if (!numberFormatsEqual(overlay.format.numberFormat, patch.numberFormat)) anyDiff = true;
-        }
-        if (patch.fill !== undefined) {
-          snapFmt.fill = baseFmt.fill ?? null;
-          if ((overlay.format.fill ?? null) !== patch.fill) anyDiff = true;
-        }
-        before[address] = snapFmt;
+        if (patch.bold !== undefined && Boolean(overlay.format.bold) !== patch.bold) anyDiff = true;
+        if (patch.italic !== undefined && Boolean(overlay.format.italic) !== patch.italic) anyDiff = true;
+        if (patch.numberFormat !== undefined && !numberFormatsEqual(overlay.format.numberFormat, patch.numberFormat)) anyDiff = true;
+        if (patch.fill !== undefined && (overlay.format.fill ?? null) !== patch.fill) anyDiff = true;
+        before[address] = formatOf(baseFmt, patch);
       }
       if (!anyDiff) {
         return { document, inverse, summary: `${canonicalRange} already has that formatting`, touched: [canonicalRange] };
@@ -928,7 +908,7 @@ export function applyOperation(
       let anchorRow: number | null = null;
       let anchorBefore: Record<string, CellValue> = {};
       if (anchorOrigin?.kind === "base") {
-        const vals = collectRowValues(snapshot, anchorOrigin.baseRow);
+        const vals = contentOfRows(snapshot, [anchorOrigin.baseRow]).before;
         if (Object.keys(vals).length > 0) {
           anchorRow = anchorOrigin.baseRow + 1;
           anchorBefore = vals;
@@ -964,14 +944,14 @@ export function applyOperation(
       }
 
       const grid = projectGrid(snapshot, document.changes);
-      const before: Record<string, CellValue> = {};
+      const baseRows: number[] = [];
       for (let r = startRow - 1; r < startRow - 1 + count; r++) {
         const origin = grid.activeRows[r];
         if (!origin) throw new Error(`Row ${r + 1} is outside the sheet.`);
         if (origin.kind === "inserted") {
           throw new Error(`Row ${r + 1} comes from pending change ${origin.byChangeId}: drop ${origin.byChangeId} instead of deleting it.`);
         }
-        Object.assign(before, collectRowValues(snapshot, origin.baseRow));
+        baseRows.push(origin.baseRow);
       }
 
       const reanchored = reanchorAfterDelete(document.changes, snapshot.tab, startRow - 1, count);
@@ -985,7 +965,7 @@ export function applyOperation(
         tab: snapshot.tab,
         startRow,
         count,
-        before,
+        ...contentOfRows(snapshot, baseRows),
       };
       const next: GoogleSheet = { ...document, changes: [...reanchored, change], nextId };
       return { document: next, inverse, summary: changeSummary(change), touched: changeTouchedAddresses(change, next) };
@@ -1005,7 +985,7 @@ export function applyOperation(
       let anchorCol: number | null = null;
       let anchorBefore: Record<string, CellValue> = {};
       if (anchorOrigin?.kind === "base") {
-        const vals = collectColValues(snapshot, anchorOrigin.baseCol);
+        const vals = contentOfCols(snapshot, [anchorOrigin.baseCol]).before;
         if (Object.keys(vals).length > 0) {
           anchorCol = anchorOrigin.baseCol;
           anchorBefore = vals;
@@ -1039,7 +1019,7 @@ export function applyOperation(
       }
 
       const grid = projectGrid(snapshot, document.changes);
-      const before: Record<string, CellValue> = {};
+      const baseCols: number[] = [];
       for (let col = startColIndex; col < startColIndex + count; col++) {
         const origin = grid.activeCols[col];
         if (!origin) throw new Error(`Column ${indexToCol(col)} is outside the sheet.`);
@@ -1048,7 +1028,7 @@ export function applyOperation(
             `Column ${indexToCol(col)} comes from pending change ${origin.byChangeId}: drop ${origin.byChangeId} instead of deleting it.`,
           );
         }
-        Object.assign(before, collectColValues(snapshot, origin.baseCol));
+        baseCols.push(origin.baseCol);
       }
 
       const reanchored = reanchorAfterDeleteCols(document.changes, snapshot.tab, startColIndex, count);
@@ -1063,7 +1043,7 @@ export function applyOperation(
         startCol,
         startColIndex,
         count,
-        before,
+        ...contentOfCols(snapshot, baseCols),
       };
       const next: GoogleSheet = { ...document, changes: [...reanchored, change], nextId };
       return { document: next, inverse, summary: changeSummary(change), touched: changeTouchedAddresses(change, next) };

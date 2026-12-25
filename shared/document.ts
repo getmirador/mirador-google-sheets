@@ -158,6 +158,8 @@ export interface DeleteRowsChange extends ChangeBase {
   count: number;
   /** Non-empty cells in the deleted rows (keyed by A1 address) for conflict checks and visual display. */
   before: Record<string, CellValue>;
+  /** Notes in the deleted rows (keyed by A1 address) for conflict checks; one made by an older version has none. */
+  notes?: Record<string, string>;
 }
 
 export interface InsertColsChange extends ChangeBase {
@@ -181,6 +183,8 @@ export interface DeleteColsChange extends ChangeBase {
   count: number;
   /** Non-empty cells in the deleted columns (keyed by A1 address) for conflict checks and visual display. */
   before: Record<string, CellValue>;
+  /** Notes in the deleted columns (keyed by A1 address) for conflict checks; one made by an older version has none. */
+  notes?: Record<string, string>;
 }
 
 export interface CommentChange extends ChangeBase {

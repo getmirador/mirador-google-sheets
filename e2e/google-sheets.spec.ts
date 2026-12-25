@@ -255,7 +255,7 @@ test("agent pulls sheet, proposes edits/rows/notes/formats, user types directly,
   expect(serialized).toContain('"note":"Includes bananas"');
 });
 
-test("conflicting cell edit stays pending with a note while non-conflicting change sends", async ({ page }) => {
+test("conflicting cell edit stays pending with a note while non-conflicting change sends, and goes once approved again", async ({ page }) => {
   const conv = await startWithTheAgent(page);
 
   await tool(conv, "app_open", { app: "google-sheets", file: "conflict.gsheet" });
@@ -278,6 +278,12 @@ test("conflicting cell edit stays pending with a note while non-conflicting chan
   await expect(frame.locator(".change-card .card-problem")).toContainText("B2 changed in Google Sheets");
   expect(google.batches).toHaveLength(1);
   expect(google.batches[0]!.requests).toHaveLength(1);
+
+  await frame.locator(".change-card").getByRole("button", { name: "Approve", exact: true }).click();
+  await frame.getByRole("button", { name: /Send to Google Sheets \(1\)/ }).click();
+  await expect(frame.locator(".change-card")).toHaveCount(0);
+  expect(google.batches).toHaveLength(2);
+  expect(JSON.stringify(google.batches[1]!.requests)).toContain('"numberValue":99');
 });
 
 test("expired sign-in shows Sign in button in view, and deleteRows + drop restores row", async ({ page }) => {

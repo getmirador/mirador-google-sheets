@@ -4,7 +4,8 @@ import { cellCount, formatQualifiedRange, formatRect, parseA1Range, rectAround, 
 import { snapshotOf, type GoogleSpreadsheetResponse } from "../shared/convert.ts";
 import type { GoogleSheet, LastSend, Snapshot } from "../shared/document.ts";
 import { wholeRangeForTab } from "../shared/ranges.ts";
-import { planPush, planUndoSend, unreadTargets, unreadUndoTargets } from "../shared/push.ts";
+import { planPush, planUndoSend, unreadTargets, unreadUndoTargets, type PushPlan } from "../shared/push.ts";
+import type { TabShift } from "../shared/shift.ts";
 import { SIGN_IN } from "../shared/sign-in.ts";
 import {
   batchUpdate,
@@ -107,6 +108,11 @@ async function read(
         invalidateToken(account);
         try {
           token = await tokenFor(account, true);
+        } catch (refreshError) {
+          refusals.push((refreshError as Error).message);
+          continue;
+        }
+        try {
           const { meta, grid } = await fetchWithToken(token);
           const snapshot = snapshotOf(grid, meta, targetRange, account, Date.now());
           if (keepForTab) tabSnapshotCache.set(googleTabKey(document.spreadsheetId, snapshot.tab), { snapshot });
@@ -251,6 +257,8 @@ export const push: AppTask<GoogleSheet> = {
     let token: string | null = null;
     let activeFresh: Snapshot | null = null;
     let lastSend: LastSend | null = null;
+    const left: PushPlan["left"] = {};
+    const shifts: TabShift[] = [];
 
     for (let i = 0; i < approvedTabs.length; i++) {
       const tabName = approvedTabs[i]!;
@@ -270,6 +278,8 @@ export const push: AppTask<GoogleSheet> = {
       const plan = planPush(documentOn(fresh), checked);
       allSent.push(...plan.sent);
       Object.assign(allProblems, plan.problems);
+      Object.assign(left, plan.left);
+      shifts.push(plan.shift);
       if (plan.requests.length > 0) {
         allRequests.push(...plan.requests);
         perTabXlsx.push({ tab: tabName, requests: plan.requests });
@@ -305,7 +315,7 @@ export const push: AppTask<GoogleSheet> = {
       }
     }
 
-    await apply({ op: "pushed", snapshot: latest, sent: allSent, problems: allProblems, lastSend });
+    await apply({ op: "pushed", snapshot: latest, sent: allSent, problems: allProblems, lastSend, left, shifts });
 
     const verb = document.localFile ? "Saved" : "Sent";
     const problemCount = Object.keys(allProblems).length;
@@ -346,6 +356,11 @@ export const undoSend: AppTask<GoogleSheet> = {
 
     if (plan.requests.length === 0) {
       throw new Error(`Couldn't undo the last send because those cells changed in ${dest}: ${plan.skipped.join("; ")}.`);
+    }
+
+    const movesRowsOrCols = plan.restoredRowOps > 0 || plan.restoredColOps > 0;
+    if (movesRowsOrCols && document.changes.some((change) => change.tab === tab && change.kind !== "reply" && change.kind !== "resolveComment")) {
+      throw new Error(`Undoing the last send moves rows or columns on “${tab}”, where changes still wait to be sent and would end up in the wrong cells. Drop those first, then undo.`);
     }
 
     progress(null, "Restoring previous values, notes and formats");

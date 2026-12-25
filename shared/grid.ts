@@ -116,6 +116,26 @@ export function baseCellAt(snapshot: Snapshot, baseRow: number, baseCol: number)
   return snapshot.cells[formatCell(baseRow, baseCol)] ?? null;
 }
 
+/** What rows or columns hold, as a change that deletes them or inserts beside them remembers it. */
+function contentWhere(snapshot: Snapshot, holds: (place: { row: number; col: number }) => boolean): { before: Record<string, CellValue>; notes: Record<string, string> } {
+  const cells = Object.entries(snapshot.cells).filter(([address]) => holds(parseCell(address)));
+  return {
+    before: Object.fromEntries(cells.flatMap(([address, { input }]) => (input.kind === "empty" ? [] : [[address, input]]))),
+    notes: Object.fromEntries(cells.flatMap(([address, { note }]) => (note ? [[address, note]] : []))),
+  };
+}
+
+export const contentOfRows = (snapshot: Snapshot, baseRows: number[]) => contentWhere(snapshot, ({ row }) => baseRows.includes(row));
+export const contentOfCols = (snapshot: Snapshot, baseCols: number[]) => contentWhere(snapshot, ({ col }) => baseCols.includes(col));
+
+/** A cell's format in the attributes a change of its format asks for. */
+export const formatOf = (cell: CellFormat, asked: CellFormat): CellFormat => ({
+  ...(asked.bold !== undefined && { bold: Boolean(cell.bold) }),
+  ...(asked.italic !== undefined && { italic: Boolean(cell.italic) }),
+  ...(asked.numberFormat !== undefined && { numberFormat: cell.numberFormat ?? null }),
+  ...(asked.fill !== undefined && { fill: cell.fill ?? null }),
+});
+
 function initialBounds(snapshot: Snapshot, changes: Change[]): { rowCount: number; colCount: number } {
   let maxRow = Math.max(snapshot.range.endRow, 20);
   let maxCol = Math.max(snapshot.range.endCol, 12);

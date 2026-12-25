@@ -9,6 +9,8 @@ import {
   type CellSnapshot,
   type CellValue,
   type Change,
+  type DeleteColsChange,
+  type DeleteRowsChange,
   type GoogleSheet,
   type LastSend,
   type SentCellUndo,
@@ -16,14 +18,64 @@ import {
   type SentRowUndo,
   type Snapshot,
 } from "./document.ts";
-import { baseCellAt, colOriginKey, projectGrid, rowOriginKey, type ColOrigin, type RowOrigin } from "./grid.ts";
+import {
+  baseCellAt,
+  colOriginKey,
+  contentOfCols,
+  contentOfRows,
+  formatOf,
+  isColChange,
+  isRowChange,
+  projectGrid,
+  rowOriginKey,
+  type ColOrigin,
+  type RowOrigin,
+} from "./grid.ts";
+import { indexAfter, type TabShift } from "./shift.ts";
 
 export interface PushPlan {
   requests: unknown[];
   sent: string[];
   problems: Record<string, string>;
   lastSend: LastSend | null;
+  /** What a change that stays pending has new: its place among the rows and columns, and, after a conflict, what it expects to find. */
+  left: Record<string, Partial<Change>>;
+  shift: TabShift;
 }
+
+/** How conflicts are told once the send is planned: a cell, row or column of the sheet as it was checked is named by where the send leaves it. */
+interface Telling {
+  cell(row: number, col: number): string;
+  row(row: number): number;
+  col(col: number): string;
+  howToSendAnyway: string;
+}
+
+interface Conflict {
+  tell(telling: Telling): string;
+  /** Whether approving the change again sends it in spite of this. */
+  canBeAccepted: boolean;
+}
+
+const acceptable = (tell: Conflict["tell"]): Conflict => ({ tell, canBeAccepted: true });
+const blocking = (tell: Conflict["tell"]): Conflict => ({ tell, canBeAccepted: false });
+
+/** Approving again accepts all that was found, so one conflict stands for the change with how many more there are. */
+function conflictOf(found: Conflict[]): Conflict | null {
+  const [first, ...others] = found;
+  const notAcceptable = found.find(({ canBeAccepted }) => !canBeAccepted);
+  if (notAcceptable || !first || others.length === 0) return notAcceptable ?? first ?? null;
+  const more = others.length === 1 ? "1 more change was found too." : `${others.length} more changes were found too.`;
+  return acceptable((telling) => first.tell({ ...telling, howToSendAnyway: `${more} ${telling.howToSendAnyway}` }));
+}
+
+const quoted = (value: CellValue) => `"${formatCellValue(value) || "(empty)"}"`;
+
+const valueChanged = ({ row, col }: { row: number; col: number }, expected: CellValue, actual: CellValue): Conflict =>
+  acceptable(({ cell, howToSendAnyway }) => `${cell(row, col)} changed in Google Sheets (now ${quoted(actual)} instead of ${quoted(expected)}). ${howToSendAnyway}`);
+
+const notReadBefore = (where: string, found: string, then: string) =>
+  `${where} ${found}, outside the range that was read. Drop this change, read a range with ${where} in it, then ${then}.`;
 
 export interface UndoSendPlan {
   requests: unknown[];
@@ -84,24 +136,6 @@ function formatToUpdateCellsPayload(fmt: CellFormat): { userEnteredFormat: Recor
   return { userEnteredFormat: cellFormat, fields };
 }
 
-function rowValuesAtBase(snapshot: Snapshot, baseRow: number): Record<string, CellValue> {
-  const out: Record<string, CellValue> = {};
-  for (const [addr, cell] of Object.entries(snapshot.cells)) {
-    const p = parseCell(addr);
-    if (p.row === baseRow && cell.input.kind !== "empty") out[addr] = cell.input;
-  }
-  return out;
-}
-
-function colValuesAtBase(snapshot: Snapshot, baseCol: number): Record<string, CellValue> {
-  const out: Record<string, CellValue> = {};
-  for (const [addr, cell] of Object.entries(snapshot.cells)) {
-    const p = parseCell(addr);
-    if (p.col === baseCol && cell.input.kind !== "empty") out[addr] = cell.input;
-  }
-  return out;
-}
-
 function rowSnapshotsAtBase(snapshot: Snapshot, baseRow: number): Record<number, CellSnapshot> {
   const out: Record<number, CellSnapshot> = {};
   for (const [addr, cell] of Object.entries(snapshot.cells)) {
@@ -119,6 +153,8 @@ function colSnapshotsAtBase(snapshot: Snapshot, baseCol: number): Record<number,
   }
   return out;
 }
+
+const hasAFormat = (format: CellFormat) => Object.values(format).some(Boolean);
 
 function formatDiffers(expected: CellFormat, actual: CellFormat): string | null {
   if (expected.bold !== undefined && Boolean(actual.bold) !== expected.bold) return "bold formatting changed";
@@ -238,6 +274,34 @@ function wasRead(fresh: Snapshot, address: string): boolean {
   return rectContains(fresh.range, parseA1Range(address));
 }
 
+/** A row or column of the grid, which shows those to be deleted in their place among the others. */
+interface ShownLine {
+  key: string;
+  insertedBy: string | null;
+  deletedBy: string | null;
+}
+
+/** Where inserted rows or columns go among the lines there are: before the first of those the grid shows after them. */
+function placeOfInsert(id: string, shown: ShownLine[], lines: string[]): number {
+  const following = new Set(shown.slice(shown.findLastIndex(({ insertedBy }) => insertedBy === id) + 1).map(({ key }) => key));
+  const place = lines.findIndex((key) => following.has(key));
+  return place === -1 ? lines.length : place;
+}
+
+/** Where the rows or columns to insert or delete that stay pending are, each once the ones before it are made in the sheet as the send leaves it. */
+function placesOfTheRest(rest: Array<{ id: string; count: number; inserts: boolean }>, shown: ShownLine[], sentLines: string[]): Map<string, number> {
+  const lines = [...sentLines];
+  return new Map(
+    rest.flatMap(({ id, count, inserts }) => {
+      const place = inserts ? placeOfInsert(id, shown, lines) : lines.indexOf(shown.find(({ deletedBy }) => deletedBy === id)?.key ?? "");
+      if (place === -1) return [];
+      if (inserts) lines.splice(place, 0, ...shown.filter(({ insertedBy }) => insertedBy === id).map(({ key }) => key));
+      else lines.splice(place, count);
+      return [[id, place] as const];
+    }),
+  );
+}
+
 /**
  * Verifies every approved change against a freshly pulled snapshot, keeps conflicted changes pending with a note,
  * and compiles all safe approved changes into one ordered `spreadsheets.batchUpdate` request list:
@@ -249,10 +313,53 @@ export function planPush(document: GoogleSheet, fresh: Snapshot): PushPlan {
 
   const grid = projectGrid(snapshot, document.changes);
   const approved = document.changes.filter((c) => c.approved && c.tab === fresh.tab);
-  const problems: Record<string, string> = {};
+  const conflicts: Record<string, Conflict> = {};
   const eligibleRowChanges: Change[] = [];
   const eligibleColChanges: Change[] = [];
   const eligibleCellChanges: Change[] = [];
+
+  const changedCells = (expectedCells: Record<string, CellValue>): Conflict[] =>
+    Object.entries(expectedCells).flatMap(([address, expected]) => {
+      const place = parseCell(address);
+      const actual = baseCellAt(fresh, place.row, place.col)?.input ?? EMPTY_VALUE;
+      return cellValuesEqual(expected, actual) ? [] : [valueChanged(place, expected, actual)];
+    });
+
+  /** Rows or columns sent into the middle of ones that stay would leave the cells to fill in those beside them. */
+  const splitsAnUnsentInsert = (before: RowOrigin | ColOrigin | null | undefined, sending: Set<string>, line: string): Conflict[] =>
+    before?.kind === "inserted" && before.offset > 0 && !sending.has(before.byChangeId)
+      ? [blocking(() => `Depends on ${line} insert ${before.byChangeId}, which isn't being sent.`)]
+      : [];
+
+  /** A value or note the change would delete unseen. An empty cell's format is no loss worth asking about: whole rows and columns have one. */
+  const contentLostWith = (
+    { before, notes }: DeleteRowsChange | DeleteColsChange,
+    isDeleted: (place: { row: number; col: number }) => boolean,
+    lineOf: (names: { row: number; col: string }) => string,
+    again: string,
+  ): Conflict[] =>
+    Object.entries(fresh.cells).flatMap(([address, cell]) => {
+      const place = parseCell(address);
+      if (!isDeleted(place)) return [];
+      const hasNewValue = cell.input.kind !== "empty" && !(address in before);
+      const hasNewNote = Boolean(cell.note) && cell.note !== notes?.[address];
+      if (!hasNewValue && !hasNewNote) return [];
+      const namesOf = ({ cell: cellNow, row, col }: Telling) => {
+        const where = cellNow(place.row, place.col);
+        const found = hasNewValue ? `${quoted(cell.input)} in ${where}` : `a note on ${where}`;
+        return { where, found, line: lineOf({ row: row(place.row), col: col(place.col) }) };
+      };
+      if (wasRead(fresh, address)) {
+        return acceptable((telling) => {
+          const { line, found } = namesOf(telling);
+          return `${line} gained ${found} in Google Sheets. ${telling.howToSendAnyway}`;
+        });
+      }
+      return blocking((telling) => {
+        const { line, found, where } = namesOf(telling);
+        return `${line} also has ${found}, outside the range that was read. Drop this change, read a range with ${where} in it, then ${again}.`;
+      });
+    });
 
   // Phase 1: check row and column ops first so cell ops inside inserted rows/cols know whether they're going through.
   const sendingInsertRowIds = new Set<string>();
@@ -260,100 +367,68 @@ export function planPush(document: GoogleSheet, fresh: Snapshot): PushPlan {
 
   for (const c of approved) {
     if (c.kind === "insertRows") {
-      let conflict: string | null = null;
-      if (c.anchorRow !== null) {
-        const baseRow = c.anchorRow - 1;
-        const freshVals = rowValuesAtBase(fresh, baseRow);
-        for (const [addr, expected] of Object.entries(c.anchorBefore)) {
-          const actual = freshVals[addr] ?? EMPTY_VALUE;
-          if (!cellValuesEqual(expected, actual)) {
-            conflict = `Row ${c.anchorRow} changed in Google Sheets (${addr} is now "${formatCellValue(actual)}" instead of "${formatCellValue(expected)}").`;
-            break;
-          }
-        }
-      }
-      if (conflict) problems[c.id] = conflict;
+      const conflict = conflictOf([...splitsAnUnsentInsert(grid.insertAnchors.get(c.id)?.beforeOrigin, sendingInsertRowIds, "row"), ...changedCells(c.anchorBefore)]);
+      if (conflict) conflicts[c.id] = conflict;
       else {
         eligibleRowChanges.push(c);
         sendingInsertRowIds.add(c.id);
       }
     } else if (c.kind === "deleteRows") {
       const baseRows = grid.deleteTargets.get(c.id) ?? [];
-      let conflict: string | null = null;
-      const checkedAddrs = new Set<string>();
-      for (const [addr, expected] of Object.entries(c.before)) {
-        checkedAddrs.add(addr);
-        const p = parseCell(addr);
-        const actual = baseCellAt(fresh, p.row, p.col)?.input ?? EMPTY_VALUE;
-        if (!cellValuesEqual(expected, actual)) {
-          conflict = `${addr} changed in Google Sheets (now "${formatCellValue(actual)}" instead of "${formatCellValue(expected)}").`;
-          break;
-        }
-      }
-      if (!conflict) {
-        for (const baseRow of baseRows) {
-          const freshVals = rowValuesAtBase(fresh, baseRow);
-          for (const [addr, actual] of Object.entries(freshVals)) {
-            if (!checkedAddrs.has(addr) && actual.kind !== "empty") {
-              conflict = wasRead(fresh, addr)
-                ? `Row ${baseRow + 1} gained new content in ${addr} ("${formatCellValue(actual)}") in Google Sheets.`
-                : `Row ${baseRow + 1} also has "${formatCellValue(actual)}" in ${addr}, outside the range that was read. Drop this change, read a range with ${addr} in it, then delete the row again.`;
-              break;
-            }
-          }
-          if (conflict) break;
-        }
-      }
-      if (conflict) problems[c.id] = conflict;
+      const conflict = conflictOf([
+        ...changedCells(c.before),
+        ...contentLostWith(c, ({ row }) => baseRows.includes(row), ({ row }) => `Row ${row}`, "delete the row again"),
+      ]);
+      if (conflict) conflicts[c.id] = conflict;
       else eligibleRowChanges.push(c);
     } else if (c.kind === "insertCols") {
-      let conflict: string | null = null;
-      if (c.anchorCol !== null) {
-        const freshVals = colValuesAtBase(fresh, c.anchorCol);
-        for (const [addr, expected] of Object.entries(c.anchorBefore)) {
-          const actual = freshVals[addr] ?? EMPTY_VALUE;
-          if (!cellValuesEqual(expected, actual)) {
-            conflict = `Column ${indexToCol(c.anchorCol)} changed in Google Sheets (${addr} is now "${formatCellValue(actual)}" instead of "${formatCellValue(expected)}").`;
-            break;
-          }
-        }
-      }
-      if (conflict) problems[c.id] = conflict;
+      const conflict = conflictOf([...splitsAnUnsentInsert(grid.insertColAnchors.get(c.id)?.beforeOrigin, sendingInsertColIds, "column"), ...changedCells(c.anchorBefore)]);
+      if (conflict) conflicts[c.id] = conflict;
       else {
         eligibleColChanges.push(c);
         sendingInsertColIds.add(c.id);
       }
     } else if (c.kind === "deleteCols") {
       const baseCols = grid.deleteColTargets.get(c.id) ?? [];
-      let conflict: string | null = null;
-      const checkedAddrs = new Set<string>();
-      for (const [addr, expected] of Object.entries(c.before)) {
-        checkedAddrs.add(addr);
-        const p = parseCell(addr);
-        const actual = baseCellAt(fresh, p.row, p.col)?.input ?? EMPTY_VALUE;
-        if (!cellValuesEqual(expected, actual)) {
-          conflict = `${addr} changed in Google Sheets (now "${formatCellValue(actual)}" instead of "${formatCellValue(expected)}").`;
-          break;
-        }
-      }
-      if (!conflict) {
-        for (const baseCol of baseCols) {
-          const freshVals = colValuesAtBase(fresh, baseCol);
-          for (const [addr, actual] of Object.entries(freshVals)) {
-            if (!checkedAddrs.has(addr) && actual.kind !== "empty") {
-              conflict = wasRead(fresh, addr)
-                ? `Column ${indexToCol(baseCol)} gained new content in ${addr} ("${formatCellValue(actual)}") in Google Sheets.`
-                : `Column ${indexToCol(baseCol)} also has "${formatCellValue(actual)}" in ${addr}, outside the range that was read. Drop this change, read a range with ${addr} in it, then delete the column again.`;
-              break;
-            }
-          }
-          if (conflict) break;
-        }
-      }
-      if (conflict) problems[c.id] = conflict;
+      const conflict = conflictOf([
+        ...changedCells(c.before),
+        ...contentLostWith(c, ({ col }) => baseCols.includes(col), ({ col }) => `Column ${col}`, "delete the column again"),
+      ]);
+      if (conflict) conflicts[c.id] = conflict;
       else eligibleColChanges.push(c);
     }
   }
+
+  /** What the change finds in the sheet, which it expects from here on: whoever approves it again accepts that. */
+  const expectingWhatIsThere = (c: Change): Partial<Change> => {
+    const cellNow = (row: number, col: number) => {
+      const [rowOrigin, colOrigin] = [grid.activeRows[row], grid.activeCols[col]];
+      return rowOrigin?.kind === "base" && colOrigin?.kind === "base" ? baseCellAt(fresh, rowOrigin.baseRow, colOrigin.baseCol) : null;
+    };
+    const eachOf = <T>(range: string, read: (cell: CellSnapshot | null) => T) =>
+      Object.fromEntries(rectCells(parseA1Range(range)).map(({ row, col, address }) => [address, read(cellNow(row, col))]));
+    switch (c.kind) {
+      case "set":
+      case "clear":
+        return { before: eachOf(c.range, (cell) => cell?.input ?? EMPTY_VALUE) };
+      case "format":
+        return { before: eachOf(c.range, (cell) => formatOf(cell?.format ?? {}, c.format)) };
+      case "note": {
+        const { row, col } = parseCell(c.cell);
+        return { before: cellNow(row, col)?.note ?? null };
+      }
+      case "deleteRows":
+        return contentOfRows(fresh, grid.deleteTargets.get(c.id) ?? []);
+      case "deleteCols":
+        return contentOfCols(fresh, grid.deleteColTargets.get(c.id) ?? []);
+      case "insertRows":
+        return { anchorBefore: c.anchorRow === null ? {} : contentOfRows(fresh, [c.anchorRow - 1]).before };
+      case "insertCols":
+        return { anchorBefore: c.anchorCol === null ? {} : contentOfCols(fresh, [c.anchorCol]).before };
+      default:
+        return {};
+    }
+  };
 
   const checkCellOrigins = (row: number, col: number, address: string): { rowOrigin: RowOrigin; colOrigin: ColOrigin } | string => {
     const rowOrigin = grid.activeRows[row];
@@ -371,26 +446,26 @@ export function planPush(document: GoogleSheet, fresh: Snapshot): PushPlan {
   // Phase 2: check cell/note/format/comment changes against `fresh` using their baseRow/baseCol origins.
   for (const c of approved) {
     if (c.kind === "insertRows" || c.kind === "deleteRows" || c.kind === "insertCols" || c.kind === "deleteCols") continue;
-    let conflict: string | null = null;
+    const found: Conflict[] = [];
 
     if (c.kind === "set" || c.kind === "clear") {
       const rect = parseA1Range(c.range);
       for (const { row, col, address } of rectCells(rect)) {
         const origins = checkCellOrigins(row, col, address);
         if (typeof origins === "string") {
-          conflict = origins;
+          found.push(blocking(() => origins));
           break;
         }
         if (origins.rowOrigin.kind === "base" && origins.colOrigin.kind === "base") {
           const expected = c.before[address] ?? EMPTY_VALUE;
           const actual = baseCellAt(fresh, origins.rowOrigin.baseRow, origins.colOrigin.baseCol)?.input ?? EMPTY_VALUE;
           if (!cellValuesEqual(expected, actual)) {
-            const liveAddr = formatCell(origins.rowOrigin.baseRow, origins.colOrigin.baseCol);
-            conflict =
-              expected.kind === "empty" && !wasRead(fresh, liveAddr)
-                ? `${liveAddr} already has "${formatCellValue(actual)}" in Google Sheets, outside the range that was read. Drop this change, read a range with ${liveAddr} in it, then make it again.`
-                : `${liveAddr} changed in Google Sheets (now "${formatCellValue(actual) || "(empty)"}" instead of "${formatCellValue(expected) || "(empty)"}").`;
-            break;
+            const place = { row: origins.rowOrigin.baseRow, col: origins.colOrigin.baseCol };
+            found.push(
+              expected.kind === "empty" && !wasRead(fresh, formatCell(place.row, place.col))
+                ? blocking(({ cell }) => notReadBefore(cell(place.row, place.col), `already has ${quoted(actual)} in Google Sheets`, "make it again"))
+                : valueChanged(place, expected, actual),
+            );
           }
         }
       }
@@ -398,11 +473,17 @@ export function planPush(document: GoogleSheet, fresh: Snapshot): PushPlan {
       const p = parseCell(c.cell);
       const origins = checkCellOrigins(p.row, p.col, c.cell);
       if (typeof origins === "string") {
-        conflict = origins;
+        found.push(blocking(() => origins));
       } else if (origins.rowOrigin.kind === "base" && origins.colOrigin.kind === "base") {
-        const actualNote = baseCellAt(fresh, origins.rowOrigin.baseRow, origins.colOrigin.baseCol)?.note ?? null;
+        const { baseRow } = origins.rowOrigin;
+        const { baseCol } = origins.colOrigin;
+        const actualNote = baseCellAt(fresh, baseRow, baseCol)?.note ?? null;
         if (actualNote !== c.before) {
-          conflict = `Note on ${formatCell(origins.rowOrigin.baseRow, origins.colOrigin.baseCol)} changed in Google Sheets since you last read it.`;
+          found.push(
+            c.before === null && !wasRead(fresh, formatCell(baseRow, baseCol))
+              ? blocking(({ cell }) => notReadBefore(cell(baseRow, baseCol), "already has a note in Google Sheets", "make it again"))
+              : acceptable(({ cell, howToSendAnyway }) => `The note on ${cell(baseRow, baseCol)} changed in Google Sheets since it was read. ${howToSendAnyway}`),
+          );
         }
       }
     } else if (c.kind === "format") {
@@ -410,31 +491,36 @@ export function planPush(document: GoogleSheet, fresh: Snapshot): PushPlan {
       for (const { row, col, address } of rectCells(rect)) {
         const origins = checkCellOrigins(row, col, address);
         if (typeof origins === "string") {
-          conflict = origins;
+          found.push(blocking(() => origins));
           break;
         }
         if (origins.rowOrigin.kind === "base" && origins.colOrigin.kind === "base") {
           const expectedFmt = c.before[address] ?? {};
-          const actualFmt = baseCellAt(fresh, origins.rowOrigin.baseRow, origins.colOrigin.baseCol)?.format ?? {};
-          const diff = formatDiffers(expectedFmt, actualFmt);
+          const { baseRow } = origins.rowOrigin;
+          const { baseCol } = origins.colOrigin;
+          const diff = formatDiffers(expectedFmt, baseCellAt(fresh, baseRow, baseCol)?.format ?? {});
           if (diff) {
-            conflict = `${formatCell(origins.rowOrigin.baseRow, origins.colOrigin.baseCol)} ${diff} in Google Sheets since you last read it.`;
-            break;
+            found.push(
+              wasRead(fresh, formatCell(baseRow, baseCol)) || hasAFormat(expectedFmt)
+                ? acceptable(({ cell, howToSendAnyway }) => `${cell(baseRow, baseCol)} ${diff} in Google Sheets since it was read. ${howToSendAnyway}`)
+                : blocking(({ cell }) => notReadBefore(cell(baseRow, baseCol), "already has formatting of its own in Google Sheets", "make it again")),
+            );
           }
         }
       }
     } else if (c.kind === "comment") {
       const p = parseCell(c.cell);
       const origins = checkCellOrigins(p.row, p.col, c.cell);
-      if (typeof origins === "string") conflict = origins;
+      if (typeof origins === "string") found.push(blocking(() => origins));
     } else if (c.kind === "reply" || c.kind === "resolveComment") {
       const thread = (fresh.comments ?? []).find((t) => t.commentId === c.commentId);
       if (!thread) {
-        conflict = `Comment thread ${c.commentId} no longer exists in Google Sheets.`;
+        found.push(blocking(() => `Comment thread ${c.commentId} no longer exists in Google Sheets.`));
       }
     }
 
-    if (conflict) problems[c.id] = conflict;
+    const conflict = conflictOf(found);
+    if (conflict) conflicts[c.id] = conflict;
     else eligibleCellChanges.push(c);
   }
 
@@ -444,19 +530,15 @@ export function planPush(document: GoogleSheet, fresh: Snapshot): PushPlan {
   const rowOpsUndo: SentRowUndo[] = [];
   const colOpsUndo: SentColUndo[] = [];
 
+  const shownRows = grid.displayRows.map(({ origin, insertedBy, deletedBy }) => ({ key: rowOriginKey(origin), insertedBy, deletedBy }));
+  const shownCols = grid.displayCols.map(({ origin, insertedBy, deletedBy }) => ({ key: colOriginKey(origin), insertedBy, deletedBy }));
   const simRows = Math.max(grid.displayRows.length, fresh.range.endRow) + 10;
   const liveRows: RowOrigin[] = [];
   for (let r = 0; r < simRows; r++) liveRows.push({ kind: "base", baseRow: r });
 
   for (const c of eligibleRowChanges) {
     if (c.kind === "insertRows") {
-      const anchor = grid.insertAnchors.get(c.id);
-      let insertIdx = c.atRow - 1;
-      if (anchor?.beforeOrigin) {
-        const found = liveRows.findIndex((o) => rowOriginKey(o) === rowOriginKey(anchor.beforeOrigin!));
-        if (found !== -1) insertIdx = found;
-      }
-      insertIdx = Math.max(0, Math.min(insertIdx, liveRows.length));
+      const insertIdx = placeOfInsert(c.id, shownRows, liveRows.map(rowOriginKey));
       const inserted: RowOrigin[] = [];
       for (let k = 0; k < c.count; k++) inserted.push({ kind: "inserted", byChangeId: c.id, offset: k });
       liveRows.splice(insertIdx, 0, ...inserted);
@@ -510,13 +592,7 @@ export function planPush(document: GoogleSheet, fresh: Snapshot): PushPlan {
 
   for (const c of eligibleColChanges) {
     if (c.kind === "insertCols") {
-      const anchor = grid.insertColAnchors.get(c.id);
-      let insertIdx = c.atColIndex;
-      if (anchor?.beforeOrigin) {
-        const found = liveCols.findIndex((o) => colOriginKey(o) === colOriginKey(anchor.beforeOrigin!));
-        if (found !== -1) insertIdx = found;
-      }
-      insertIdx = Math.max(0, Math.min(insertIdx, liveCols.length));
+      const insertIdx = placeOfInsert(c.id, shownCols, liveCols.map(colOriginKey));
       const inserted: ColOrigin[] = [];
       for (let k = 0; k < c.count; k++) inserted.push({ kind: "inserted", byChangeId: c.id, offset: k });
       liveCols.splice(insertIdx, 0, ...inserted);
@@ -776,7 +852,27 @@ export function planPush(document: GoogleSheet, fresh: Snapshot): PushPlan {
         }
       : null;
 
-  return { requests, sent, problems, lastSend };
+  const rowNow = (row: number) => indexAfter(rowOpsUndo, row) ?? row;
+  const colNow = (col: number) => indexAfter(colOpsUndo, col) ?? col;
+  const telling: Telling = {
+    cell: (row, col) => formatCell(rowNow(row), colNow(col)),
+    row: (row) => rowNow(row) + 1,
+    col: (col) => indexToCol(colNow(col)),
+    howToSendAnyway: "Approve it again to send it anyway.",
+  };
+  const problems = Object.fromEntries(Object.entries(conflicts).map(([id, conflict]) => [id, conflict.tell(telling)]));
+  const rest = document.changes.filter((c) => c.tab === fresh.tab && !sent.includes(c.id));
+  const rowPlaces = placesOfTheRest(rest.filter(isRowChange).map(({ id, count, kind }) => ({ id, count, inserts: kind === "insertRows" })), shownRows, liveRows.map(rowOriginKey));
+  const colPlaces = placesOfTheRest(rest.filter(isColChange).map(({ id, count, kind }) => ({ id, count, inserts: kind === "insertCols" })), shownCols, liveCols.map(colOriginKey));
+  const placeOf = (c: Change): Partial<Change> => {
+    const [row, col] = [rowPlaces.get(c.id), colPlaces.get(c.id)];
+    if (row !== undefined) return c.kind === "insertRows" ? { atRow: row + 1 } : { startRow: row + 1 };
+    if (col !== undefined) return c.kind === "insertCols" ? { atCol: indexToCol(col), atColIndex: col } : { startCol: indexToCol(col), startColIndex: col };
+    return {};
+  };
+  const left = Object.fromEntries(rest.map((c) => [c.id, { ...placeOf(c), ...(conflicts[c.id]?.canBeAccepted && expectingWhatIsThere(c)) } as Partial<Change>]));
+  const linesOf = (operations: Array<SentRowUndo | SentColUndo>) => operations.map(({ kind, startIndex, count }) => ({ kind, startIndex, count }));
+  return { requests, sent, problems, lastSend, left, shift: { tab: fresh.tab, rowOps: linesOf(rowOpsUndo), colOps: linesOf(colOpsUndo) } };
 }
 
 function restoreSnapshotCellRequest(sheetId: number, row: number, col: number, snap: CellSnapshot): unknown | null {

@@ -72,6 +72,24 @@ describe("host tasks (pull, push, sign-in)", () => {
     expect(getDoc().snapshot?.cells["B4"]?.formatted).toBe("$30.75");
   });
 
+  test("push goes on to the next account when an expired token can't be renewed", async () => {
+    const gc = fakeGcloud(["bela@example.com", "ana@example.com"]);
+    activeFake = fakeSheets(sampleGoogleResponse(), ["bela@example.com", "ana@example.com"]);
+    process.env.GOOGLE_SHEETS_API_URL = activeFake.url;
+    process.env.GOOGLE_SHEETS_GCLOUD = gc.program;
+    const linked = applyOperation(newDocument(), { op: "link", url: "https://docs.google.com/spreadsheets/d/1testSpreadsheetIdForMiradorSheets/edit" }, agent).document;
+    const first = runContext(linked, agent);
+    await pull.run(first.ctx);
+    expect(first.getDoc().snapshot?.account).toBe("bela@example.com");
+
+    writeFileSync(join(gc.folder, "expired"), "bela@example.com\n");
+    activeFake.expireNextToken = "token-for-bela@example.com";
+    const changed = applyOperation(applyOperation(first.getDoc(), { op: "set", cell: "B2", value: 99 }, agent).document, { op: "approveAll" }, you).document;
+    const sent = runContext(changed, you);
+    expect(await push.run(sent.ctx)).toContain("Sent 1 change");
+    expect(sent.getDoc().snapshot?.account).toBe("ana@example.com");
+  });
+
   test("push rejects agent, sends safe changes, and keeps conflicted ones pending", async () => {
     const gc = fakeGcloud(["ana@example.com"]);
     const resp = sampleGoogleResponse();
@@ -440,6 +458,61 @@ describe("host tasks (pull, push, sign-in)", () => {
     expect(doc.snapshot?.cells["A1"]?.formatted).toBe("Updated Summary");
     // Refreshing after 401 should spawn print-access-token once.
     expect(gcloudCalls().slice(callsBefore401)).toEqual(["auth print-access-token ana@example.com"]);
+  });
+
+  test("a change on a tab that isn't open is sent once approved again after a conflict", async () => {
+    const gc = fakeGcloud(["ana@example.com"]);
+    const resp = sampleGoogleResponse();
+    resp.sheets!.push({ properties: { sheetId: 43, title: "Other", gridProperties: { rowCount: 10, columnCount: 5 } }, data: [] });
+    activeFake = fakeSheets(resp, ["ana@example.com"]);
+    process.env.GOOGLE_SHEETS_API_URL = activeFake.url;
+    process.env.GOOGLE_SHEETS_GCLOUD = gc.program;
+    const linked = applyOperation(newDocument(), { op: "link", url: "https://docs.google.com/spreadsheets/d/1testSpreadsheetIdForMiradorSheets/edit" }, agent).document;
+    const pulled = runContext(linked, agent);
+    await pull.run(pulled.ctx);
+    const send = async (doc: GoogleSheet) => {
+      const pushed = runContext(applyOperation(doc, { op: "approveAll" }, you).document, you);
+      await push.run(pushed.ctx);
+      return pushed.getDoc();
+    };
+
+    const edited = applyOperation(pulled.getDoc(), { op: "set", cell: "B2", value: 99 }, agent).document;
+    const switched = runContext(applyOperation(edited, { op: "window", tab: "Other", range: "A1:E10" }, you).document, you);
+    await switchTab.run(switched.ctx);
+    const theirs = structuredClone(resp);
+    theirs.sheets![0]!.data![0]!.rowData![1]!.values![1] = { userEnteredValue: { numberValue: 7 }, formattedValue: "7" };
+    activeFake.spreadsheet = theirs;
+    const conflicted = await send(switched.getDoc());
+    expect(conflicted.changes[0]!.problem).toStartWith('B2 changed in Google Sheets (now "7" instead of "10.5").');
+
+    const sent = await send(conflicted);
+    expect({ left: sent.changes, batches: activeFake.batches.length }).toEqual({ left: [], batches: 1 });
+  });
+
+  test("undoing a send that moves rows waits until no other change is pending on the tab", async () => {
+    const gc = fakeGcloud(["ana@example.com"]);
+    const withTheRowInserted = sampleGoogleResponse();
+    withTheRowInserted.sheets![0]!.data![0]!.rowData!.splice(1, 0, { values: [] });
+    activeFake = fakeSheets(sampleGoogleResponse(), ["ana@example.com"]);
+    process.env.GOOGLE_SHEETS_API_URL = activeFake.url;
+    process.env.GOOGLE_SHEETS_GCLOUD = gc.program;
+    const linked = applyOperation(newDocument(), { op: "link", url: "https://docs.google.com/spreadsheets/d/1testSpreadsheetIdForMiradorSheets/edit" }, agent).document;
+    const pulled = runContext(linked, agent);
+    await pull.run(pulled.ctx);
+    for (const waiting of [{ op: "deleteRows", startRow: 3 }, { op: "insertRows", atRow: 3 }, { op: "set", cell: "B3", value: 99 }]) {
+      let doc = applyOperation(applyOperation(pulled.getDoc(), waiting, agent).document, { op: "insertRows", atRow: 2 }, agent).document;
+      doc = applyOperation(doc, { op: "approve", id: "c2", approved: true }, you).document;
+      const pushed = runContext(doc, you);
+      activeFake.spreadsheet = sampleGoogleResponse();
+      await push.run(pushed.ctx);
+      activeFake.spreadsheet = withTheRowInserted;
+      const sentBatches = activeFake.batches.length;
+      await expect(undoSend.run(pushed.ctx)).rejects.toThrow("Drop those first, then undo.");
+      expect(activeFake.batches).toHaveLength(sentBatches);
+
+      const dropped = runContext(applyOperation(pushed.getDoc(), { op: "drop", id: "c1" }, you).document, you);
+      expect(await undoSend.run(dropped.ctx)).toContain("1 row change");
+    }
   });
 
   test("push invalidates tab snapshot cache for sent tabs", async () => {
